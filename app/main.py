@@ -384,6 +384,12 @@ def akzsa_logo():
     return FileResponse(_LOGO_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
+@app.get("/assets/akzsa-bimi.svg", include_in_schema=False)
+def akzsa_bimi_logo():
+    """BIMI logo: mail providers fetch it to show the sender avatar."""
+    return FileResponse(Path(__file__).parent / "assets" / "akzsa-bimi.svg", media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.get("/health")
 async def health():
     return {
