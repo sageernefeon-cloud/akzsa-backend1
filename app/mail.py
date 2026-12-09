@@ -23,6 +23,14 @@ _FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans
 _BG, _CARD, _BORDER = "#0B0F14", "#121923", "#1E2A38"
 _TEXT, _MUTED, _ACCENT = "#E6EDF3", "#8B98A8", "#2DD4BF"
 
+# Public HTTPS address of the logo. Mail clients fetch it themselves, so it must be reachable without login.
+# The backend serves it at /assets/akzsa-logo.png; override with AKZSA_LOGO_URL to host it somewhere else.
+DEFAULT_LOGO_URL = "https://api.nefeon.site/assets/akzsa-logo.png"
+
+
+def _logo_url() -> str:
+    return os.getenv("AKZSA_LOGO_URL", "").strip() or DEFAULT_LOGO_URL
+
 
 def _mask(address: str) -> str:
     name, _, domain = address.partition("@")
@@ -72,8 +80,10 @@ def _layout(title: str, preheader: str, body_html: str) -> str:
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="{_BG}" style="background:{_BG};">
 <tr><td align="center" style="padding:32px 16px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;">
-<tr><td style="padding:0 4px 18px;font-family:{_FONT};font-size:20px;font-weight:700;letter-spacing:.3px;color:{_TEXT};">
-<span style="color:{_ACCENT};">&#9679;</span>&nbsp; AKZSA</td></tr>
+<tr><td align="center" style="padding:0 4px 20px;font-family:{_FONT};">
+<img src="{html.escape(_logo_url(), quote=True)}" alt="AKZSA" width="64" height="64"
+ style="display:block;margin:0 auto 10px;width:64px;height:64px;border:0;border-radius:16px;outline:none;text-decoration:none;">
+<span style="font-size:18px;font-weight:700;letter-spacing:1.5px;color:{_TEXT};">AKZSA</span></td></tr>
 <tr><td bgcolor="{_CARD}" style="background:{_CARD};border:1px solid {_BORDER};border-radius:16px;padding:32px 28px;font-family:{_FONT};color:{_TEXT};">
 {body_html}
 </td></tr>

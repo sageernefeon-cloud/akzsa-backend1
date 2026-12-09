@@ -13,7 +13,9 @@ from typing import List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Depends, Query, Request, WebSocket
-from fastapi.responses import JSONResponse, Response
+from pathlib import Path
+
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -200,7 +202,7 @@ async def request_context(request: Request, call_next):
         response = JSONResponse(status_code=500, content={"detail": "Internal server error."})
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = "no-store"
+    response.headers.setdefault("Cache-Control", "no-store")
     response.headers["Referrer-Policy"] = "no-referrer"
     # Method, path and status only: never query strings, headers, bodies, transcripts, tokens or install ids.
     logger.info("request_id=%s %s %s -> %s in %dms", request_id, request.method, request.url.path, response.status_code, int((time.monotonic() - started) * 1000))
@@ -371,6 +373,15 @@ def _authenticate(authorization: Optional[str]) -> str:
 
 def require_client_token(request: Request, authorization: Optional[str] = Header(default=None)) -> None:
     request.state.user_id = _authenticate(authorization)
+
+
+_LOGO_PATH = Path(__file__).parent / "assets" / "akzsa-logo.png"
+
+
+@app.get("/assets/akzsa-logo.png", include_in_schema=False)
+def akzsa_logo():
+    """Public logo used in emails. Mail clients load it without any login, and may cache it."""
+    return FileResponse(_LOGO_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/health")
