@@ -60,7 +60,11 @@ class Base(unittest.TestCase):
         self.fast_hash.stop()
         self.env.stop()
 
-    def signup(self, email="asha@example.com", password="correct-horse-9", phone="9876543210", name="Asha Rao"):
+    def signup(self, email="asha@example.com", password="correct-horse-9", phone=None, name="Asha Rao"):
+        # One phone number per account: the first signup in a test gets 9876543210, the next ones 9876543211, ...
+        if phone is None:
+            phone = str(9876543210 + self.__dict__.setdefault("_signups", 0))
+            self._signups += 1
         return accounts.signup(self.db, email, password, name, phone)
 
 

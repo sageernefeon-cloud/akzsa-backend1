@@ -5,6 +5,7 @@ ON CONFLICT upserts and plain subqueries. Do not put a literal % in a query (Pos
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sqlite3
@@ -114,6 +115,15 @@ class Database:
         with self.tx() as conn:
             for statement in _DDL:
                 conn.execute(statement.replace("{INT}", int_type))
+        # One account per phone number. If old duplicates exist the index cannot be built yet: keep running (the signup
+        # and profile checks still apply) and say so in the log. scripts/fix_duplicate_phones.py clears the duplicates.
+        try:
+            with self.tx() as conn:
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_phone_unique ON users (phone) WHERE phone IS NOT NULL")
+        except Exception:
+            logging.getLogger("akzsa.db").warning(
+                "users_phone_unique was not created because some phone numbers are used twice. Run: python scripts/fix_duplicate_phones.py --apply"
+            )
 
     @contextmanager
     def tx(self) -> Iterator[Conn]:

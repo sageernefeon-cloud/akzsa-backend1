@@ -26,6 +26,7 @@ MAX_DEVICES_PER_USER = 10
 _BAD_CODE = "That code is incorrect or has expired. Request a new one and try again."
 _BAD_LOGIN = "Incorrect email or password. If you signed up with Google, continue with Google or use Forgot password."
 _SESSION_ENDED = "Your session has ended. Please log in again."
+_PHONE_TAKEN = "This phone number is already registered with another account. Use a different number, or log in to that account."
 
 
 class AccountError(Exception):
@@ -99,10 +100,13 @@ def signup(db: Database, email: str, password: str, name: str, phone: str) -> Di
     password_hash = _valid(security.hash_password, password)
     user_id, now = str(uuid.uuid4()), _now()
     exists = AccountError(409, "An account with this email already exists. Log in, or use Forgot password.")
+    taken = AccountError(409, _PHONE_TAKEN)
     try:
         with db.tx() as conn:
             if conn.one("SELECT id FROM users WHERE email = :e", {"e": email}):
                 raise exists
+            if conn.one("SELECT id FROM users WHERE phone = :p", {"p": phone}):
+                raise taken
             conn.execute(
                 "INSERT INTO users (id, email, name, phone, password_hash, created_at, updated_at, last_login_at) "
                 "VALUES (:i, :e, :n, :p, :h, :t, :t, :t)",
@@ -111,8 +115,10 @@ def signup(db: Database, email: str, password: str, name: str, phone: str) -> Di
             user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
             return _issue_session(conn, user)
     except Exception as error:
-        if dbmod.is_integrity_error(error):  # two signups for the same email at the same moment
-            raise exists from None
+        if dbmod.is_integrity_error(error):  # two signups for the same email or phone at the same moment
+            with db.tx() as conn:
+                same_email = conn.one("SELECT id FROM users WHERE email = :e", {"e": email})
+            raise (exists if same_email else taken) from None
         raise
 
 
@@ -176,6 +182,11 @@ def google_login(
                 else:
                     user_id = user["id"]
                 if phone_number:
+                    current = conn.one("SELECT phone FROM users WHERE id = :i", {"i": user_id})
+                    if current and not current["phone"] and conn.one(
+                        "SELECT id FROM users WHERE phone = :p AND id <> :i", {"p": phone_number, "i": user_id}
+                    ):
+                        raise AccountError(409, _PHONE_TAKEN)
                     conn.execute(
                         "UPDATE users SET phone = :p, updated_at = :t WHERE id = :i AND phone IS NULL",
                         {"p": phone_number, "t": now, "i": user_id},
@@ -187,6 +198,8 @@ def google_login(
         except Exception as error:
             if attempt == 1 and dbmod.is_integrity_error(error):  # another request created the same user first
                 continue
+            if phone_number and dbmod.is_integrity_error(error):
+                raise AccountError(409, _PHONE_TAKEN) from None
             raise
     raise AccountError(500, "Something went wrong. Please try again.")  # unreachable; keeps type checkers calm
 
@@ -309,10 +322,19 @@ def update_profile(db: Database, user_id: str, name: Optional[str], phone: Optio
     if phone is not None:
         changes["p"] = _valid(security.normalize_phone, phone)
         sets.append("phone = :p")
-    with db.tx() as conn:
-        if conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = :i", changes) == 0:
-            raise AccountError(401, _SESSION_ENDED)
-        user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+    try:
+        with db.tx() as conn:
+            if phone is not None and conn.one(
+                "SELECT id FROM users WHERE phone = :p AND id <> :i", {"p": changes["p"], "i": user_id}
+            ):
+                raise AccountError(409, _PHONE_TAKEN)
+            if conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = :i", changes) == 0:
+                raise AccountError(401, _SESSION_ENDED)
+            user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+    except Exception as error:
+        if phone is not None and dbmod.is_integrity_error(error):
+            raise AccountError(409, _PHONE_TAKEN) from None
+        raise
     return public_user(user)
 
 
