@@ -344,6 +344,9 @@ def delete_account(db: Database, user_id: str) -> None:
         for table in ("refresh_tokens", "reset_codes", "devices"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = :u", {"u": user_id})
         conn.execute("DELETE FROM users WHERE id = :u", {"u": user_id})
+    from app import quota
+
+    quota.purge_user(db, user_id)
 
 
 # ---------- push devices ----------

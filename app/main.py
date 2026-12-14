@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from app import asr_guard, audio_chunks, auth_routes, favicons, gifs, identity, intent, keypool, limits, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
+from app import asr_guard, audio_chunks, auth_routes, billing, favicons, gifs, identity, intent, keypool, limits, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
 
 load_dotenv()
 
@@ -180,6 +180,7 @@ app = FastAPI(
 
 
 auth_routes.install(app)
+billing.install(app)
 
 
 @app.middleware("http")
@@ -536,7 +537,7 @@ async def _transcribe_with_sarvam_long(chunks, language: str, vocabulary: str) -
     return joined
 
 
-@app.post("/v1/voice/transcribe")
+@app.post("/v1/voice/transcribe", dependencies=[Depends(quota.gate_mic)])
 async def transcribe_voice(
     request: Request,
     _: None = Depends(require_client_token),
@@ -720,6 +721,7 @@ async def transcribe_voice(
         except (httpx.TimeoutException, httpx.RequestError, KeyError, IndexError, ValueError, TypeError):
             logger.warning("Voice cleanup failed; using raw transcript")
 
+    await quota.charge_mic_seconds(audio_bytes, content_type, audio_seconds)
     return JSONResponse(
         {
             "transcript": transcript[:10000],
@@ -740,7 +742,7 @@ async def transcribe_voice(
     )
 
 
-@app.post("/v1/commands/interpret", response_model=CommandResponse)
+@app.post("/v1/commands/interpret", response_model=CommandResponse, dependencies=[Depends(quota.charge_command)])
 async def interpret_command(
     request: CommandRequest,
     _: None = Depends(require_client_token),
@@ -900,7 +902,7 @@ async def _translate_with_sarvam(text: str, language: Optional[str]) -> Optional
     return "".join(translated_parts), model
 
 
-@app.post("/v1/ai/transform", response_model=TransformResponse)
+@app.post("/v1/ai/transform", response_model=TransformResponse, dependencies=[Depends(quota.charge_tool)])
 async def ai_transform(
     request: TransformRequest,
     raw_request: Request,
@@ -930,7 +932,7 @@ async def ai_transform(
             raise HTTPException(status_code=502, detail="The translation service could not process this request. Please retry.")
 
     web_facts = ""
-    if request.task == "reply" and request.web_search is not False:
+    if request.task == "reply" and request.web_search is not False and quota.web_search_allowed():
         try:     # a slow lookup must never make the reply itself late
             web_facts = await asyncio.wait_for(
                 _reply_web_facts(request.text, request.context or "", request.instruction or "", x_akzsa_install_id, _client_ip(raw_request)),
@@ -1282,7 +1284,7 @@ async def ai_favicon(
     return Response(content=data, media_type=content_type, headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
 
 
-@app.post("/v1/ai/chat/decide", response_model=ChatDecideResponse)
+@app.post("/v1/ai/chat/decide", response_model=ChatDecideResponse, dependencies=[Depends(quota.gate_chat_helper)])
 async def ai_chat_decide(
     request: ChatRequest,
     _: None = Depends(require_client_token),
@@ -1292,7 +1294,7 @@ async def ai_chat_decide(
     needed (and writes the query). The app uses the answer to show "Searching the web" while step 2 (/v1/ai/chat with
     web_query) runs. Nothing is searched here. Without a search key the answer is always "no"."""
     last = request.messages[-1]
-    if not (request.web_search and TAVILY_API_KEY and GROQ_API_KEY and last.role == "user"):
+    if not (request.web_search and TAVILY_API_KEY and GROQ_API_KEY and last.role == "user" and quota.web_search_allowed()):
         return ChatDecideResponse(search=False)
     today = datetime.now(IST).strftime("%A, %d %B %Y")
     decision = await _decide_web_search(request.messages, today)
@@ -1302,7 +1304,7 @@ async def ai_chat_decide(
     return ChatDecideResponse(search=need, query=(websearch.build_query(query or last.content) if need else ""))
 
 
-@app.post("/v1/ai/chat", response_model=ChatResponse)
+@app.post("/v1/ai/chat", response_model=ChatResponse, dependencies=[Depends(quota.charge_chat)])
 async def ai_chat(
     request: ChatRequest,
     raw_request: Request,
@@ -1326,7 +1328,7 @@ async def ai_chat(
     search_note = ""
     search_query = ""
     last = request.messages[-1]
-    if request.web_search and last.role == "user":
+    if request.web_search and last.role == "user" and quota.web_search_allowed():
         today = datetime.now(IST).strftime("%A, %d %B %Y")
         need, query = False, ""
         if request.web_query.strip():                                         # the app already asked the AI (/decide)
@@ -1349,6 +1351,8 @@ async def ai_chat(
                 extra_system.append({"role": "system", "content": websearch.format_context(results, today, summary)})
             else:
                 extra_system.append({"role": "system", "content": websearch.failure_context(today)})
+    if request.web_search and last.role == "user" and not quota.web_search_allowed():
+        search_note = "Web search is part of AKZSA Pro."
     # Letters, emails, reports and essays: add format rules and allow a longer answer than a normal chat reply.
     writing_kind = writing.kind_for_chat([turn.content for turn in request.messages if turn.role == "user"])
     if writing_kind:
@@ -1420,7 +1424,7 @@ CHAT_INTENT_SYSTEM_PROMPT = (
     "Output only the JSON object {\"wants_actions\": true} or {\"wants_actions\": false}. No other words."
 )
 
-@app.post("/v1/ai/chat/intent", response_model=ChatIntentResponse)
+@app.post("/v1/ai/chat/intent", response_model=ChatIntentResponse, dependencies=[Depends(quota.gate_chat_helper)])
 async def ai_chat_intent(
     request: ChatIntentRequest,
     _: None = Depends(require_client_token),
@@ -1467,7 +1471,7 @@ class TranslitResponse(BaseModel):
     cached: bool = False
 
 
-@app.post("/v1/typing/transliterate", response_model=TranslitResponse)
+@app.post("/v1/typing/transliterate", response_model=TranslitResponse, dependencies=[Depends(quota.identify_only)])
 async def transliterate_typing(
     request: TranslitRequest,
     _: None = Depends(require_client_token),
@@ -1486,6 +1490,7 @@ async def transliterate_typing(
     hit = TRANSLIT_CACHE.get(key)
     if hit is not None:
         return TranslitResponse(text=hit, language=target, cached=True)
+    await quota.charge_chars(len(word))
     try:
         async with provider_slot(), httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0)) as client:
             response = await client.post(
@@ -1579,6 +1584,9 @@ async def voice_stream(websocket: WebSocket):
     allowed, _retry = VOICE_LIMITER.check(user_id or headers.get("x-akzsa-install-id"), ip)
     if not allowed:
         return await refuse("Too many requests. Please wait a moment and try again.")
+    mic_left = await asyncio.to_thread(quota.mic_remaining, user_id)
+    if mic_left is not None and mic_left <= 0:
+        return await refuse(await asyncio.to_thread(quota.mic_limit_text, user_id))
     try:
         await asyncio.wait_for(STREAM_SLOTS.acquire(), timeout=0.05)
     except asyncio.TimeoutError:
@@ -1593,7 +1601,11 @@ async def voice_stream(websocket: WebSocket):
             return await refuse("The live speech provider could not be reached.", code=1011)
         await websocket.send_text(json.dumps({"type": "ready", "provider": "sarvam", "model": SARVAM_STT_MODEL, "language": language}))
 
+        live_started = time.monotonic()
+
         async def read_client():
+            if mic_left is not None and time.monotonic() - live_started >= mic_left:
+                return None          # the free voice time for today is used up
             try:
                 message = await websocket.receive()
             except Exception:
@@ -1608,6 +1620,11 @@ async def voice_stream(websocket: WebSocket):
             await websocket.send_text(json.dumps(payload, ensure_ascii=False))
 
         stats = await stream_relay.run(read_client, send_client, upstream)
+        if user_id:
+            await asyncio.to_thread(quota.charge_mic_seconds_for, user_id, float(stats.get("audio_seconds") or 0.0))
+            if mic_left is not None and time.monotonic() - live_started >= mic_left:
+                with contextlib.suppress(Exception):
+                    await send_client({"type": "error", "code": "quota_exceeded", "message": await asyncio.to_thread(quota.mic_limit_text, user_id), "fatal": True})
         logger.info("live dictation ended (%s): %s s of audio, %s phrases", stats["end_reason"], stats["audio_seconds"], stats["phrases"])
         with contextlib.suppress(Exception):
             await websocket.close()
