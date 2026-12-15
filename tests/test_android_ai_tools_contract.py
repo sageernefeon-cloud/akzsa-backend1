@@ -6,12 +6,18 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "server"))
 
 from app import transform  # noqa: E402
 
 KOTLIN = ROOT / "AKZSA-Android/app/src/main/java/com/nefeon/akzsa/keyboard/AiTools.kt"
+
+
+# This guard needs the Android project next to the server (the original monorepo). In the standalone backend repo it is skipped.
+pytestmark = pytest.mark.skipif(not KOTLIN.exists(), reason="Android project is not next to the backend in this checkout")
 
 
 def _blocks(source: str):

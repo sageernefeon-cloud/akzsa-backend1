@@ -30,7 +30,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app import accounts, auth_routes, limits, quota
+from app import accounts, auth_routes, limits, quota, settings
 from app import db as dbmod
 
 logger = logging.getLogger("akzsa.billing")
@@ -52,11 +52,7 @@ def _env(name: str, default: str = "") -> str:
 
 
 def price_paise(plan: str) -> int:
-    try:
-        value = int(_env(f"AKZSA_PRICE_{plan.upper()}_PAISE", str(_PRICE_DEFAULT[plan])))
-    except ValueError:
-        value = _PRICE_DEFAULT[plan]
-    return max(100, value)
+    return max(100, settings.get_int(f"AKZSA_PRICE_{plan.upper()}_PAISE", _PRICE_DEFAULT[plan]))
 
 
 def public_url() -> str:
@@ -130,14 +126,31 @@ def get_plans() -> Dict[str, Any]:
 
 class CheckoutIn(BaseModel):
     plan: Literal["monthly", "yearly"]
+    offer_id: Optional[str] = Field(default=None, max_length=64)      # an offer card the person tapped; the server re-checks it
 
 
-def _record_payment(user_id: str, plan: str, amount: int, ref: str, link_id: str) -> None:
+def _record_payment(user_id: str, plan: str, amount: int, ref: str, link_id: str, offer_id: Optional[str] = None) -> None:
     with quota.database().tx() as conn:
         conn.execute(
-            "INSERT INTO akzsa_payments (id, user_id, plan, amount_paise, link_id, status, created_at) VALUES (:i, :u, :p, :a, :l, 'created', :t)",
-            {"i": ref, "u": user_id, "p": plan, "a": amount, "l": link_id, "t": int(time.time())},
+            "INSERT INTO akzsa_payments (id, user_id, plan, amount_paise, link_id, status, created_at, offer_id) VALUES (:i, :u, :p, :a, :l, 'created', :t, :o)",
+            {"i": ref, "u": user_id, "p": plan, "a": amount, "l": link_id, "t": int(time.time()), "o": offer_id},
         )
+
+
+def _price_for_checkout(user_id: str, plan: str, offer_id: Optional[str]) -> Tuple[int, Optional[str]]:
+    """The amount to charge, always decided here. A valid offer lowers it; an invalid one is refused, never ignored,
+    so a person never pays full price while believing they got the offer."""
+    if not offer_id:
+        return price_paise(plan), None
+    from app import offers
+
+    user_plan = quota.plan_of(user_id)
+    try:
+        with offers.database().tx() as conn:
+            offer = offers.usable_offer(conn, offer_id, user_id, plan, user_plan)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    return max(100, int(offer["price_paise"])), offer["id"]
 
 
 @router.post("/v1/billing/checkout")
@@ -149,7 +162,7 @@ async def checkout(body: CheckoutIn, request: Request, user_id: str = Depends(au
     if not allowed:
         raise HTTPException(status_code=429, detail="Too many payment attempts. Please wait a few minutes.", headers={"Retry-After": str(wait)})
     plan = body.plan
-    amount = price_paise(plan)                  # the price always comes from the server, never from the app
+    amount, offer_id = await asyncio.to_thread(_price_for_checkout, user_id, plan, body.offer_id)   # the price always comes from the server
     user = await asyncio.to_thread(accounts.get_user, dbmod.get_database(), user_id)
     ref = uuid.uuid4().hex
     customer: Dict[str, str] = {}
@@ -167,7 +180,7 @@ async def checkout(body: CheckoutIn, request: Request, user_id: str = Depends(au
         "reference_id": ref,
         "notify": {"sms": False, "email": False},
         "reminder_enable": False,
-        "notes": {"plan": plan, "app": "akzsa"},
+        "notes": {"plan": plan, "app": "akzsa", **({"offer": offer_id} if offer_id else {})},
         "callback_url": public_url() + "/v1/billing/return",
         "callback_method": "get",
         "expire_by": int(time.time()) + 30 * 60,
@@ -183,8 +196,8 @@ async def checkout(body: CheckoutIn, request: Request, user_id: str = Depends(au
     if not link_id or urlparse(url).scheme != "https" or not (host == "rzp.io" or host.endswith(".rzp.io") or host == "razorpay.com" or host.endswith(".razorpay.com")):
         logger.warning("Razorpay returned an unexpected payment link")
         raise HTTPException(status_code=502, detail="The payment provider returned an unexpected answer.")
-    await asyncio.to_thread(_record_payment, user_id, plan, amount, ref, link_id)
-    return {"url": url, "ref": ref, "plan": plan, "amount_paise": amount}
+    await asyncio.to_thread(_record_payment, user_id, plan, amount, ref, link_id, offer_id)
+    return {"url": url, "ref": ref, "plan": plan, "amount_paise": amount, "offer_id": offer_id}
 
 
 _RETURN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -213,34 +226,90 @@ def verify_signature(raw_body: bytes, signature: str, secret: str) -> bool:
 def activate_payment(link_id: str, reference_id: str, payment_id: str, amount: int, currency: str) -> str:
     """Returns 'activated', 'duplicate', 'unknown' or 'mismatch'. Runs in one transaction, so a repeated or parallel
     webhook can never add the days twice."""
+    return _activate(link_id, reference_id, payment_id, amount, currency)[0]
+
+
+def _activate(link_id: str, reference_id: str, payment_id: str, amount: int, currency: str) -> Tuple[str, str, int]:
+    """Same as activate_payment, plus (user_id, new expiry) so the caller can tell the person."""
     now = int(time.time())
     try:
         with quota.database().tx() as conn:
             row = conn.one("SELECT * FROM akzsa_payments WHERE link_id = :l", {"l": link_id})
             if row is None or (reference_id and row["id"] != reference_id):
-                return "unknown"
+                return "unknown", "", 0
             if row["status"] == "paid":
-                return "duplicate"
+                return "duplicate", "", 0
             if currency != "INR" or int(amount) != int(row["amount_paise"]):
-                return "mismatch"
+                return "mismatch", "", 0
             changed = conn.execute(
                 "UPDATE akzsa_payments SET status = 'paid', rzp_payment_id = :p, paid_at = :t WHERE id = :i AND status <> 'paid'",
                 {"p": payment_id, "t": now, "i": row["id"]},
             )
             if changed != 1:
-                return "duplicate"
+                return "duplicate", "", 0
             current = conn.one("SELECT expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": row["user_id"]})
             base = max(now, int(current["expires_at"])) if current else now
+            days = PLAN_DAYS.get(row["plan"], 30)
+            expires = base + days * quota.SECONDS_PER_DAY
             conn.execute(
                 "INSERT INTO akzsa_subscriptions (user_id, plan, expires_at, updated_at) VALUES (:u, 'pro', :e, :t) "
                 "ON CONFLICT (user_id) DO UPDATE SET plan = 'pro', expires_at = excluded.expires_at, updated_at = excluded.updated_at",
-                {"u": row["user_id"], "e": base + PLAN_DAYS.get(row["plan"], 30) * quota.SECONDS_PER_DAY, "t": now},
+                {"u": row["user_id"], "e": expires, "t": now},
             )
-        return "activated"
+            conn.execute("UPDATE akzsa_payments SET days_added = :d WHERE id = :i", {"d": days, "i": row["id"]})
+        return "activated", row["user_id"], expires
     except Exception as error:
         if dbmod.is_integrity_error(error):
-            return "duplicate"
+            return "duplicate", "", 0
         raise
+
+
+def _handle_status_event(name: str, payload: Dict[str, Any]) -> str:
+    """Link expired or cancelled (nobody paid) and refunds. All of it is idempotent: Razorpay may send an event twice."""
+    from app import notifications
+
+    now = int(time.time())
+    if name in {"payment_link.expired", "payment_link.cancelled"}:
+        link = (payload.get("payment_link") or {}).get("entity") or {}
+        link_id = str(link.get("id") or "")
+        if not link_id:
+            return "ignored"
+        status = "expired" if name.endswith("expired") else "cancelled"
+        with quota.database().tx() as conn:
+            changed = conn.execute("UPDATE akzsa_payments SET status = :s WHERE link_id = :l AND status = 'created'", {"s": status, "l": link_id})
+        return status if changed else "ignored"
+    # refund.processed
+    refund = (payload.get("refund") or {}).get("entity") or {}
+    payment_id = str(refund.get("payment_id") or "")
+    try:
+        refunded = int(refund.get("amount") or 0)
+    except (TypeError, ValueError):
+        return "ignored"
+    if not payment_id or refunded <= 0:
+        return "ignored"
+    user_id = ""
+    with quota.database().tx() as conn:
+        row = conn.one("SELECT * FROM akzsa_payments WHERE rzp_payment_id = :p", {"p": payment_id})
+        if row is None or row["status"] != "paid":
+            return "ignored"
+        if refunded < int(row["amount_paise"]):
+            logger.warning("partial refund received; Pro time left unchanged (adjust by hand if needed)")
+            conn.execute("UPDATE akzsa_payments SET refund_paise = :r WHERE id = :i", {"r": refunded, "i": row["id"]})
+            return "partial refund noted"
+        conn.execute("UPDATE akzsa_payments SET status = 'refunded', refunded_at = :t, refund_paise = :r WHERE id = :i AND status = 'paid'",
+                     {"t": now, "r": refunded, "i": row["id"]})
+        user_id = row["user_id"]
+        if _env("AKZSA_REFUND_REVOKES_PRO", "true").lower() not in {"0", "false", "no", "off"}:
+            days = int(row["days_added"] or PLAN_DAYS.get(row["plan"], 30))
+            sub = conn.one("SELECT expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
+            if sub is not None:
+                new_expiry = int(sub["expires_at"]) - days * quota.SECONDS_PER_DAY
+                if new_expiry <= now:
+                    conn.execute("DELETE FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
+                else:
+                    conn.execute("UPDATE akzsa_subscriptions SET expires_at = :e, updated_at = :t WHERE user_id = :u", {"e": new_expiry, "t": now, "u": user_id})
+    notifications.payment_refunded(user_id, payment_id)
+    return "refunded"
 
 
 @router.post("/v1/billing/webhook", include_in_schema=False)
@@ -256,6 +325,9 @@ async def webhook(request: Request, x_razorpay_signature: Optional[str] = Header
         payload = event.get("payload") or {}
     except (ValueError, UnicodeDecodeError, AttributeError):
         raise HTTPException(status_code=400, detail="Bad payload.")
+    if name in {"payment_link.expired", "payment_link.cancelled", "refund.processed"}:
+        handled = await asyncio.to_thread(_handle_status_event, name, payload)
+        return JSONResponse({"ok": True, "result": handled})
     if name != "payment_link.paid":
         return JSONResponse({"ok": True, "ignored": name[:40]})
     try:
@@ -277,9 +349,12 @@ async def webhook(request: Request, x_razorpay_signature: Optional[str] = Header
         if str(confirmed.get("status")) != "captured" or int(confirmed.get("amount") or 0) != amount or str(confirmed.get("currency")) != currency:
             logger.warning("billing webhook: Razorpay does not confirm this payment")
             return JSONResponse({"ok": True, "ignored": "not confirmed"})
-    result = await asyncio.to_thread(activate_payment, link_id, reference_id, payment_id, amount, currency)
+    result, paid_user, new_expiry = await asyncio.to_thread(_activate, link_id, reference_id, payment_id, amount, currency)
     if result == "activated":
         logger.info("Pro activated by payment")
+        from app import notifications
+
+        await asyncio.to_thread(notifications.payment_success, paid_user, payment_id, new_expiry)
     elif result in {"mismatch", "unknown"}:
         logger.warning("billing webhook: payment did not match a checkout (%s)", result)
     return JSONResponse({"ok": True, "result": result})

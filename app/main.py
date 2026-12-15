@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from app import asr_guard, audio_chunks, auth_routes, billing, favicons, gifs, identity, intent, keypool, limits, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
+from app import admin_api, asr_guard, audio_chunks, auth_routes, billing, notifications, offers, favicons, gifs, identity, intent, keypool, limits, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
 
 load_dotenv()
 
@@ -30,7 +30,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 APP_NAME = "AKZSA Backend"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 GROQ_API_KEY = keypool.register("Groq", os.getenv("GROQ_API_KEY", "").strip())
 # openai/gpt-oss-120b is the larger model Groq recommends now that llama-3.3-70b-versatile has been retired.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
@@ -181,6 +181,9 @@ app = FastAPI(
 
 auth_routes.install(app)
 billing.install(app)
+notifications.install(app)
+offers.install(app)
+admin_api.install(app)
 
 
 @app.middleware("http")

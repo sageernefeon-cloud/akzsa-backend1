@@ -74,7 +74,7 @@ class FcmClient:
             self._token_expires = now + int(body.get("expires_in", 3600))
             return self._token
 
-    def send(self, device_token: str, title: str, body: str, data: Optional[Dict[str, Any]] = None) -> str:
+    def send(self, device_token: str, title: str, body: str, data: Optional[Dict[str, Any]] = None, channel: Optional[str] = None) -> str:
         """Returns "ok", "invalid" (token is dead: delete it) or "error" (try again later)."""
         if not self.configured:
             return "error"
@@ -83,6 +83,8 @@ class FcmClient:
             "notification": {"title": title[:100], "body": body[:500]},
             "android": {"priority": "HIGH"},
         }
+        if channel:
+            message["android"]["notification"] = {"channel_id": channel[:64]}   # the app creates these channels (Account / Offers)
         if data:
             message["data"] = {str(k)[:64]: str(v)[:500] for k, v in list(data.items())[:20]}
         try:
@@ -120,7 +122,7 @@ def set_client(client: Optional[FcmClient]) -> None:
     _client = client
 
 
-def notify_user(database: Any, user_id: str, title: str, body: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+def notify_user(database: Any, user_id: str, title: str, body: str, data: Optional[Dict[str, Any]] = None, channel: Optional[str] = None) -> Dict[str, int]:
     """Push to every device a person is logged in on. Dead tokens are removed. Returns counts."""
     from app import accounts  # local import: accounts does not depend on push, this just keeps import order simple
 
@@ -128,7 +130,7 @@ def notify_user(database: Any, user_id: str, title: str, body: str, data: Option
     tokens = accounts.device_tokens(database, user_id)
     sent, dead = 0, []
     for token in tokens:
-        result = client.send(token, title, body, data)
+        result = client.send(token, title, body, data, channel)
         if result == "ok":
             sent += 1
         elif result == "invalid":

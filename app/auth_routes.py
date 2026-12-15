@@ -128,6 +128,7 @@ class ProfileIn(BaseModel):
 class DeviceIn(BaseModel):
     fcm_token: str = Field(min_length=20, max_length=4096)
     platform: str = Field(default="android", max_length=16)
+    app_version: str = Field(default="", max_length=32)
 
 
 class PushIn(BaseModel):
@@ -255,7 +256,11 @@ def delete_me(user_id: str = Depends(current_user_id)) -> dict:
 @router.post("/devices")
 def add_device(body: DeviceIn, user_id: str = Depends(current_user_id)) -> dict:
     platform = body.platform.strip().lower() or "android"
-    accounts.register_device(_database(), user_id, body.fcm_token.strip(), platform)
+    first = accounts.register_device(_database(), user_id, body.fcm_token.strip(), platform, body.app_version)
+    if first:
+        from app import notifications
+
+        notifications.welcome(user_id)      # once per person; never raises
     return {"ok": True}
 
 

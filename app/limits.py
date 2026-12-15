@@ -48,6 +48,20 @@ class SlidingWindowLimiter:
                 self._evict(cutoff)
             return True, 0
 
+    def peek(self, key: str) -> Tuple[bool, int]:
+        """Like check() but records nothing: is this key currently blocked? Returns (blocked, retry_after_seconds)."""
+        now = self._clock()
+        with self._lock:
+            q = self._hits.get(key)
+            if not q:
+                return False, 0
+            cutoff = now - self.window_s
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= self.limit:
+                return True, max(1, int(q[0] + self.window_s - now) + 1)
+            return False, 0
+
     def _evict(self, cutoff: float) -> None:
         for k in [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]:
             del self._hits[k]

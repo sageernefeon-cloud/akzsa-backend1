@@ -32,7 +32,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from app import db as dbmod
-from app import security
+from app import security, settings
 
 logger = logging.getLogger("akzsa.quota")
 
@@ -72,7 +72,7 @@ def normalise_plan(plan: Optional[str]) -> str:
 
 def limits_for(plan: str) -> Dict[str, Any]:
     plan = normalise_plan(plan)
-    out: Dict[str, Any] = {k: _env_int(f"AKZSA_{plan.upper()}_{k.upper()}", v) for k, v in _DEFAULTS[plan].items()}
+    out: Dict[str, Any] = {k: max(0, settings.get_int(f"AKZSA_{plan.upper()}_{k.upper()}", v)) for k, v in _DEFAULTS[plan].items()}
     out["search"] = plan == "pro"
     return out
 
@@ -138,6 +138,11 @@ def database() -> dbmod.Database:
                 with database.tx() as conn:
                     for statement in _DDL:
                         conn.execute(statement.replace("{INT}", int_type))
+                # Added after the first release: which offer a payment used, and refund bookkeeping.
+                database.ensure_column("akzsa_payments", "offer_id", "TEXT")
+                database.ensure_column("akzsa_payments", "refunded_at", int_type)
+                database.ensure_column("akzsa_payments", "refund_paise", "INTEGER")
+                database.ensure_column("akzsa_payments", "days_added", "INTEGER")
                 _schema_for = database
     return database
 

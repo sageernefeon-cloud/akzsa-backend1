@@ -344,26 +344,32 @@ def delete_account(db: Database, user_id: str) -> None:
         for table in ("refresh_tokens", "reset_codes", "devices"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = :u", {"u": user_id})
         conn.execute("DELETE FROM users WHERE id = :u", {"u": user_id})
-    from app import quota
+    from app import notifications, quota
 
     quota.purge_user(db, user_id)
+    notifications.purge_user(db, user_id)
 
 
 # ---------- push devices ----------
 
-def register_device(db: Database, user_id: str, fcm_token: str, platform: str = "android") -> None:
+def register_device(db: Database, user_id: str, fcm_token: str, platform: str = "android", app_version: str = "") -> bool:
+    """Saves (or refreshes) a push token. Returns True when this is the first device this person has registered."""
     now = _now()
+    version = (app_version or "").strip()[:32] or None
     with db.tx() as conn:
+        first = conn.one("SELECT 1 AS x FROM devices WHERE user_id = :u", {"u": user_id}) is None
         conn.execute(
-            "INSERT INTO devices (fcm_token, user_id, platform, created_at, updated_at) VALUES (:f, :u, :p, :t, :t) "
-            "ON CONFLICT (fcm_token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform, updated_at = excluded.updated_at",
-            {"f": fcm_token, "u": user_id, "p": platform, "t": now},
+            "INSERT INTO devices (fcm_token, user_id, platform, created_at, updated_at, app_version, last_seen_at) VALUES (:f, :u, :p, :t, :t, :v, :t) "
+            "ON CONFLICT (fcm_token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform, updated_at = excluded.updated_at, "
+            "app_version = COALESCE(excluded.app_version, devices.app_version), last_seen_at = excluded.last_seen_at",
+            {"f": fcm_token, "u": user_id, "p": platform, "t": now, "v": version},
         )
         conn.execute(
             "DELETE FROM devices WHERE user_id = :u AND fcm_token <> :f AND fcm_token NOT IN "
             "(SELECT fcm_token FROM devices WHERE user_id = :u AND fcm_token <> :f ORDER BY updated_at DESC LIMIT :k)",
             {"u": user_id, "f": fcm_token, "k": MAX_DEVICES_PER_USER - 1},
         )
+    return first
 
 
 def unregister_device(db: Database, user_id: str, fcm_token: str) -> None:

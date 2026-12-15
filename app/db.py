@@ -115,6 +115,9 @@ class Database:
         with self.tx() as conn:
             for statement in _DDL:
                 conn.execute(statement.replace("{INT}", int_type))
+        # Columns added after the first release (CREATE TABLE IF NOT EXISTS does not touch an existing table).
+        self.ensure_column("devices", "app_version", "TEXT")
+        self.ensure_column("devices", "last_seen_at", int_type)
         # One account per phone number. If old duplicates exist the index cannot be built yet: keep running (the signup
         # and profile checks still apply) and say so in the log. scripts/fix_duplicate_phones.py clears the duplicates.
         try:
@@ -124,6 +127,21 @@ class Database:
             logging.getLogger("akzsa.db").warning(
                 "users_phone_unique was not created because some phone numbers are used twice. Run: python scripts/fix_duplicate_phones.py --apply"
             )
+
+    def ensure_column(self, table: str, column: str, ddl_type: str) -> None:
+        """Adds a column if it is missing. Safe to call on every start. Names are code constants, never user input."""
+        if not (re.fullmatch(r"[a-z_]+", table) and re.fullmatch(r"[a-z_]+", column) and re.fullmatch(r"[A-Z ]+", ddl_type)):
+            raise ValueError("bad column definition")
+        try:
+            with self.tx() as conn:
+                if self.pg:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl_type}")
+                else:
+                    have = {row["name"] for row in conn.all(f"PRAGMA table_info({table})")}
+                    if column not in have:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+        except Exception:
+            logging.getLogger("akzsa.db").warning("could not add column %s.%s", table, column)
 
     @contextmanager
     def tx(self) -> Iterator[Conn]:
