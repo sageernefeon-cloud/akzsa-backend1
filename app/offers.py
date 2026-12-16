@@ -66,6 +66,8 @@ def database() -> dbmod.Database:
                 with db.tx() as conn:
                     for statement in _DDL:
                         conn.execute(statement.replace("{INT}", int_type))
+                db.ensure_column("akzsa_offers", "play_offer_id", "TEXT")
+                db.ensure_column("akzsa_offers", "play_base_plan_id", "TEXT")
                 _schema_for = db
     return db
 
@@ -111,6 +113,14 @@ def _clean(data: Dict[str, Any], existing: Optional[Dict[str, Any]] = None) -> D
             raise ValueError("Only a Pro button can carry a price.")
         if price < 100:
             raise ValueError("The offer price must be at least 100 paise (Rs 1).")
+    play_offer = str(merged.get("play_offer_id") or "").strip()
+    play_base = str(merged.get("play_base_plan_id") or "").strip()
+    if play_offer or play_base:
+        if not (play_offer and play_base):
+            raise ValueError("A Google Play offer needs both the offer id and the base plan id.")
+        if PLAN_OF_ACTION.get(action) != play_base:
+            raise ValueError("The base plan id must match the button: monthly or yearly.")
+        price = None                       # Google Play decides and shows the price
     starts, ends = merged.get("starts_at"), merged.get("ends_at")
     starts = None if starts in (None, "") else int(starts)
     ends = None if ends in (None, "") else int(ends)
@@ -126,6 +136,7 @@ def _clean(data: Dict[str, Any], existing: Optional[Dict[str, Any]] = None) -> D
         "action": action, "link": link, "price_paise": price, "starts_at": starts, "ends_at": ends, "audience": audience,
         "priority": max(-1000, min(1000, int(merged.get("priority") or 0))), "active": 1 if merged.get("active", True) else 0,
         "one_per_user": 1 if merged.get("one_per_user", True) else 0, "max_uses": max_uses,
+        "play_offer_id": play_offer, "play_base_plan_id": play_base,
     }
 
 
@@ -138,8 +149,8 @@ def create(data: Dict[str, Any]) -> Dict[str, Any]:
     with database().tx() as conn:
         conn.execute(
             "INSERT INTO akzsa_offers (id, title, text, image_url, badge, button_label, action, link, price_paise, starts_at, ends_at, audience, "
-            "priority, active, one_per_user, max_uses, created_at, updated_at) VALUES (:i, :title, :text, :image_url, :badge, :button_label, :action, "
-            ":link, :price_paise, :starts_at, :ends_at, :audience, :priority, :active, :one_per_user, :max_uses, :c, :c)", fields)
+            "priority, active, one_per_user, max_uses, play_offer_id, play_base_plan_id, created_at, updated_at) VALUES (:i, :title, :text, :image_url, :badge, :button_label, :action, "
+            ":link, :price_paise, :starts_at, :ends_at, :audience, :priority, :active, :one_per_user, :max_uses, :play_offer_id, :play_base_plan_id, :c, :c)", fields)
         return conn.one("SELECT * FROM akzsa_offers WHERE id = :i", {"i": fields["i"]})
 
 
@@ -154,7 +165,7 @@ def update(offer_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         conn.execute(
             "UPDATE akzsa_offers SET title = :title, text = :text, image_url = :image_url, badge = :badge, button_label = :button_label, action = :action, "
             "link = :link, price_paise = :price_paise, starts_at = :starts_at, ends_at = :ends_at, audience = :audience, priority = :priority, "
-            "active = :active, one_per_user = :one_per_user, max_uses = :max_uses, updated_at = :t WHERE id = :i", fields)
+            "active = :active, one_per_user = :one_per_user, max_uses = :max_uses, play_offer_id = :play_offer_id, play_base_plan_id = :play_base_plan_id, updated_at = :t WHERE id = :i", fields)
         return conn.one("SELECT * FROM akzsa_offers WHERE id = :i", {"i": offer_id})
 
 
@@ -173,7 +184,17 @@ def list_all() -> List[Dict[str, Any]]:
 
 def _uses(conn: Any, offer_id: str) -> int:
     row = conn.one("SELECT COUNT(*) AS n FROM akzsa_payments WHERE offer_id = :o AND status IN ('paid', 'refunded')", {"o": offer_id})
-    return int(row["n"]) if row else 0
+    play = conn.one("SELECT COUNT(*) AS n FROM akzsa_play_purchases WHERE offer_id = :o AND state <> 'pending'", {"o": offer_id})
+    return (int(row["n"]) if row else 0) + int(play["n"])
+
+
+def _play_used_up(conn: Any, offer: Dict[str, Any], user_id: str) -> bool:
+    if offer["max_uses"] is not None and _uses(conn, offer["id"]) >= offer["max_uses"]:
+        return True
+    if not offer["one_per_user"]:
+        return False
+    row = conn.one("SELECT COUNT(*) AS n FROM akzsa_play_purchases WHERE offer_id = :o AND user_id = :u AND state <> 'pending'", {"o": offer["id"], "u": user_id})
+    return int(row["n"]) > 0
 
 
 # ---------------------------------------------------------------- what a person may see and use
@@ -213,6 +234,7 @@ def _card(offer: Dict[str, Any], base_prices: Dict[str, Any]) -> Dict[str, Any]:
         "id": offer["id"], "title": offer["title"], "text": offer["text"], "image_url": offer["image_url"], "badge": offer["badge"],
         "button_label": offer["button_label"], "action": offer["action"], "link": offer["link"], "plan": plan,
         "ends_at": offer["ends_at"], "price_paise": None, "original_paise": None,
+        "play_offer_id": offer.get("play_offer_id") or None, "play_base_plan_id": offer.get("play_base_plan_id") or None,
     }
     if plan and offer["price_paise"] is not None:
         card["price_paise"] = offer["price_paise"]
@@ -231,6 +253,8 @@ def active_for(user_id: str, now: Optional[int] = None) -> List[Dict[str, Any]]:
         rows = conn.all("SELECT * FROM akzsa_offers WHERE active = 1 ORDER BY priority DESC, created_at DESC")
         for offer in rows:
             if not (_in_window(offer, now) and _audience_ok(offer, plan)):
+                continue
+            if offer.get("play_offer_id") and _play_used_up(conn, offer, user_id):
                 continue
             if offer["price_paise"] is not None:
                 try:

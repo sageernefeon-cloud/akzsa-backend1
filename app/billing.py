@@ -30,7 +30,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app import accounts, auth_routes, limits, quota, settings
+from app import accounts, auth_routes, limits, play, quota, settings
 from app import db as dbmod
 
 logger = logging.getLogger("akzsa.billing")
@@ -119,7 +119,7 @@ def get_usage(user_id: str = Depends(auth_routes.current_user_id)) -> Dict[str, 
 @router.get("/v1/billing/plans")
 def get_plans() -> Dict[str, Any]:
     free, pro = quota.limits_for("free"), quota.limits_for("pro")
-    return {"prices": prices(), "free": free, "pro": pro, "payments_available": razorpay_configured()}
+    return {"prices": prices(), "free": free, "pro": pro, "payments_available": razorpay_configured(), "play": play.info()}
 
 
 # ---------------------------------------------------------------- routes: checkout
@@ -392,4 +392,5 @@ def admin_plan(body: AdminPlanIn, x_admin_key: Optional[str] = Header(default=No
 def install(app) -> None:
     app.add_exception_handler(quota.QuotaExceeded, quota.handle_exceeded)
     app.include_router(router)
+    app.include_router(play.router)
     quota.install_refund(app)

@@ -378,6 +378,8 @@ class OfferIn(BaseModel):
     active: Optional[bool] = None
     one_per_user: Optional[bool] = None
     max_uses: Optional[int] = None
+    play_offer_id: Optional[str] = Field(default=None, max_length=63)
+    play_base_plan_id: Optional[str] = Field(default=None, max_length=63)
 
 
 def _offer_data(body: OfferIn) -> Dict[str, Any]:

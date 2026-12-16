@@ -121,6 +121,16 @@ _DDL = [
         created_at {INT} NOT NULL,
         paid_at {INT}
     )""",
+    """CREATE TABLE IF NOT EXISTS akzsa_play_purchases (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        base_plan TEXT NOT NULL,
+        offer_id TEXT,
+        state TEXT NOT NULL,
+        expires_at {INT} NOT NULL,
+        updated_at {INT} NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS akzsa_play_user_idx ON akzsa_play_purchases (user_id)",
     "CREATE INDEX IF NOT EXISTS akzsa_payments_user_idx ON akzsa_payments (user_id)",
     "CREATE INDEX IF NOT EXISTS akzsa_usage_day_idx ON akzsa_usage (day)",
 ]
@@ -149,13 +159,22 @@ def database() -> dbmod.Database:
 
 # ---------------------------------------------------------------- plans and usage
 
+PLAY_ENTITLED = ("active", "grace", "canceled")      # "canceled" keeps Pro until the paid period ends
+
+
+def pro_until(conn, user_id: str, now: int) -> int:
+    """When Pro ends (0 = not Pro): the later of Razorpay/admin time and a live Google Play subscription."""
+    sub = conn.one("SELECT plan, expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
+    own = int(sub["expires_at"]) if sub and sub["plan"] == "pro" else 0
+    play = conn.one("SELECT COALESCE(MAX(expires_at), 0) AS e FROM akzsa_play_purchases WHERE user_id = :u AND state IN ('active', 'grace', 'canceled')", {"u": user_id})
+    end = max(own, int(play["e"]))
+    return end if end > now else 0
+
+
 def plan_of(user_id: str, now: Optional[int] = None) -> str:
     now = now if now is not None else _now()
     with database().tx() as conn:
-        row = conn.one("SELECT plan, expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
-    if row and row["plan"] == "pro" and int(row["expires_at"]) > now:
-        return "pro"
-    return "free"
+        return "pro" if pro_until(conn, user_id, now) else "free"
 
 
 def _used(conn, user_id: str, day: str, kind: str) -> int:
@@ -177,8 +196,7 @@ def try_charge(user_id: str, kind: str, amount: int, now: Optional[int] = None) 
     now = now if now is not None else _now()
     day = day_key(now)
     with database().tx() as conn:
-        sub = conn.one("SELECT plan, expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
-        plan = "pro" if sub and sub["plan"] == "pro" and int(sub["expires_at"]) > now else "free"
+        plan = "pro" if pro_until(conn, user_id, now) else "free"
         limit = int(limits_for(plan)[kind])
         if limit <= 0 or amount > limit:
             return False, _used(conn, user_id, day, kind), limit, plan
@@ -204,8 +222,7 @@ def refund(user_id: str, kind: str, amount: int, day: str) -> None:
 def remaining(user_id: str, kind: str, now: Optional[int] = None) -> int:
     now = now if now is not None else _now()
     with database().tx() as conn:
-        sub = conn.one("SELECT plan, expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
-        plan = "pro" if sub and sub["plan"] == "pro" and int(sub["expires_at"]) > now else "free"
+        plan = "pro" if pro_until(conn, user_id, now) else "free"
         lim = limits_for(plan)
         left = int(lim[kind]) - _used(conn, user_id, day_key(now), kind)
         if kind == "mic" and int(lim.get("mic_month", 0)) > 0:
@@ -227,8 +244,7 @@ def add_mic_seconds(user_id: str, seconds: int, now: Optional[int] = None) -> No
     now = now if now is not None else _now()
     day = day_key(now)
     with database().tx() as conn:
-        sub = conn.one("SELECT plan, expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
-        plan = "pro" if sub and sub["plan"] == "pro" and int(sub["expires_at"]) > now else "free"
+        plan = "pro" if pro_until(conn, user_id, now) else "free"
         limit = int(limits_for(plan)["mic"])
         conn.execute(
             "INSERT INTO akzsa_usage (user_id, day, kind, amount) VALUES (:u, :d, 'mic', 0) ON CONFLICT (user_id, day, kind) DO NOTHING",
@@ -242,8 +258,8 @@ def snapshot(user_id: str, now: Optional[int] = None) -> Dict[str, Any]:
     now = now if now is not None else _now()
     day = day_key(now)
     with database().tx() as conn:
-        sub = conn.one("SELECT plan, expires_at FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
-        pro = bool(sub and sub["plan"] == "pro" and int(sub["expires_at"]) > now)
+        until = pro_until(conn, user_id, now)
+        pro = bool(until)
         plan = "pro" if pro else "free"
         lim = limits_for(plan)
         used = {k: _used(conn, user_id, day, k) for k in ("mic", "tools", "chat", "chars")}
@@ -251,7 +267,7 @@ def snapshot(user_id: str, now: Optional[int] = None) -> Dict[str, Any]:
     return {
         "plan": plan,
         "pro": pro,
-        "expires_at": int(sub["expires_at"]) if pro else None,
+        "expires_at": until if pro else None,
         "resets_at": next_reset(now),
         "limits": {k: lim[k] for k in ("mic", "tools", "chat", "chars")} | {"mic_month": lim["mic_month"], "web_search": lim["search"]},
         "used": used | {"mic_month": month_used},
