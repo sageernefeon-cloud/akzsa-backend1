@@ -266,7 +266,7 @@ def list_payments(status: str = "", limit: int = 25, offset: int = 0, _: str = A
         clause, params["s"] = " WHERE p.status = :s", status
     with dbmod.get_database().tx() as conn:
         total = int(conn.one(f"SELECT COUNT(*) AS c FROM akzsa_payments p{clause}", {k: v for k, v in params.items() if k in {"s"}})["c"])
-        rows = conn.all("SELECT p.id, p.user_id, u.email, p.plan, p.amount_paise, p.status, p.created_at, p.paid_at, p.refunded_at, p.refund_paise, p.offer_id "
+        rows = conn.all("SELECT p.id, p.user_id, u.email, p.plan, p.amount_paise, p.status, p.created_at, p.paid_at, p.refunded_at, p.refund_paise, p.offer_id, p.provider "
                         f"FROM akzsa_payments p LEFT JOIN users u ON u.id = p.user_id{clause} ORDER BY p.created_at DESC LIMIT :l OFFSET :o", params)
     return {"total": total, "payments": rows}
 
@@ -378,6 +378,8 @@ class OfferIn(BaseModel):
     active: Optional[bool] = None
     one_per_user: Optional[bool] = None
     max_uses: Optional[int] = None
+    play_offer_id: Optional[str] = Field(default=None, max_length=63)       # Google Play offer id (Play Console > subscription > offers)
+    play_base_plan_id: Optional[str] = Field(default=None, max_length=63)   # Google Play base plan id
 
 
 def _offer_data(body: OfferIn) -> Dict[str, Any]:

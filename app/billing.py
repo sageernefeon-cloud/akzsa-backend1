@@ -63,6 +63,12 @@ def razorpay_configured() -> bool:
     return bool(_env("RAZORPAY_KEY_ID") and _env("RAZORPAY_KEY_SECRET"))
 
 
+def razorpay_checkout_enabled() -> bool:
+    """Set AKZSA_RAZORPAY_CHECKOUT=false once the Play Store app sells Pro through Google Play. Razorpay still works for
+    the website and for old app versions until then."""
+    return _env("AKZSA_RAZORPAY_CHECKOUT", "true").lower() not in {"0", "false", "no", "off"}
+
+
 def prices() -> Dict[str, Any]:
     return {
         plan: {"amount_paise": price_paise(plan), "days": PLAN_DAYS[plan], "label": PLAN_LABEL[plan]}
@@ -112,14 +118,20 @@ def get_usage(user_id: str = Depends(auth_routes.current_user_id)) -> Dict[str, 
     """What this account has used today and what it is allowed. The app shows it; the server enforces it."""
     data = quota.snapshot(user_id)
     data["prices"] = prices()
-    data["payments_available"] = razorpay_configured()
+    data["payments_available"] = razorpay_configured() and razorpay_checkout_enabled()
+    from app import play_billing
+
+    data["play"] = play_billing.public_config()
     return data
 
 
 @router.get("/v1/billing/plans")
 def get_plans() -> Dict[str, Any]:
     free, pro = quota.limits_for("free"), quota.limits_for("pro")
-    return {"prices": prices(), "free": free, "pro": pro, "payments_available": razorpay_configured()}
+    from app import play_billing
+
+    return {"prices": prices(), "free": free, "pro": pro, "payments_available": razorpay_configured() and razorpay_checkout_enabled(),
+            "play": play_billing.public_config()}
 
 
 # ---------------------------------------------------------------- routes: checkout
@@ -150,6 +162,8 @@ def _price_for_checkout(user_id: str, plan: str, offer_id: Optional[str]) -> Tup
             offer = offers.usable_offer(conn, offer_id, user_id, plan, user_plan)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error))
+    if offer["price_paise"] is None:
+        raise HTTPException(status_code=409, detail="This offer is only available through Google Play in the app.")
     return max(100, int(offer["price_paise"])), offer["id"]
 
 
@@ -157,6 +171,8 @@ def _price_for_checkout(user_id: str, plan: str, offer_id: Optional[str]) -> Tup
 async def checkout(body: CheckoutIn, request: Request, user_id: str = Depends(auth_routes.current_user_id)) -> Dict[str, Any]:
     if not razorpay_configured():
         raise HTTPException(status_code=503, detail="Payments are not available yet.")
+    if not razorpay_checkout_enabled():
+        raise HTTPException(status_code=410, detail="Please subscribe from the Google Play Store app.")
     ip = request.client.host if request.client else "unknown"
     allowed, wait = CHECKOUT_LIMITER.check(user_id, ip)
     if not allowed:
@@ -392,4 +408,7 @@ def admin_plan(body: AdminPlanIn, x_admin_key: Optional[str] = Header(default=No
 def install(app) -> None:
     app.add_exception_handler(quota.QuotaExceeded, quota.handle_exceeded)
     app.include_router(router)
+    from app import play_billing
+
+    play_billing.install(app)
     quota.install_refund(app)

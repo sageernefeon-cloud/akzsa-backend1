@@ -143,6 +143,12 @@ def database() -> dbmod.Database:
                 database.ensure_column("akzsa_payments", "refunded_at", int_type)
                 database.ensure_column("akzsa_payments", "refund_paise", "INTEGER")
                 database.ensure_column("akzsa_payments", "days_added", "INTEGER")
+                # Google Play: which provider took the money, the purchase token and the Google order id.
+                database.ensure_column("akzsa_payments", "provider", "TEXT")
+                database.ensure_column("akzsa_payments", "purchase_token", "TEXT")
+                database.ensure_column("akzsa_payments", "order_id", "TEXT")
+                # The part of expires_at that came from Google Play (the rest came from Razorpay or the admin).
+                database.ensure_column("akzsa_subscriptions", "play_expires_at", int_type)
                 _schema_for = database
     return database
 

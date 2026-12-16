@@ -13,6 +13,7 @@ Button actions
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -66,6 +67,9 @@ def database() -> dbmod.Database:
                 with db.tx() as conn:
                     for statement in _DDL:
                         conn.execute(statement.replace("{INT}", int_type))
+                # Google Play: the offer and base plan ids from Play Console that this card launches.
+                db.ensure_column("akzsa_offers", "play_offer_id", "TEXT")
+                db.ensure_column("akzsa_offers", "play_base_plan_id", "TEXT")
                 _schema_for = db
     return db
 
@@ -85,7 +89,7 @@ def _now() -> int:
 def _clean(data: Dict[str, Any], existing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Validates the admin's fields. Raises ValueError with a message the admin can read."""
     merged = dict(existing or {})
-    merged.update({k: v for k, v in data.items() if v is not None or k in {"price_paise", "starts_at", "ends_at", "max_uses"}})
+    merged.update({k: v for k, v in data.items() if v is not None or k in {"price_paise", "starts_at", "ends_at", "max_uses", "play_offer_id", "play_base_plan_id"}})
     title = str(merged.get("title") or "").strip()
     if not title:
         raise ValueError("The offer needs a title.")
@@ -120,7 +124,15 @@ def _clean(data: Dict[str, Any], existing: Optional[Dict[str, Any]] = None) -> D
     max_uses = None if max_uses in (None, "") else int(max_uses)
     if max_uses is not None and max_uses < 1:
         raise ValueError("The maximum number of uses must be at least 1.")
+    play_offer = str(merged.get("play_offer_id") or "").strip()
+    play_base = str(merged.get("play_base_plan_id") or "").strip()
+    if (play_offer or play_base) and action not in PLAN_OF_ACTION:
+        raise ValueError("Only a Pro button can use a Google Play offer.")
+    for play_id in (play_offer, play_base):
+        if play_id and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", play_id):
+            raise ValueError("Google Play ids use lowercase letters, digits and hyphens only (copy them from Play Console).")
     return {
+        "play_offer_id": play_offer or None, "play_base_plan_id": play_base or None,
         "title": title[:80], "text": str(merged.get("text") or "").strip()[:300], "image_url": image,
         "badge": str(merged.get("badge") or "").strip()[:24], "button_label": str(merged.get("button_label") or "").strip()[:30],
         "action": action, "link": link, "price_paise": price, "starts_at": starts, "ends_at": ends, "audience": audience,
@@ -138,8 +150,8 @@ def create(data: Dict[str, Any]) -> Dict[str, Any]:
     with database().tx() as conn:
         conn.execute(
             "INSERT INTO akzsa_offers (id, title, text, image_url, badge, button_label, action, link, price_paise, starts_at, ends_at, audience, "
-            "priority, active, one_per_user, max_uses, created_at, updated_at) VALUES (:i, :title, :text, :image_url, :badge, :button_label, :action, "
-            ":link, :price_paise, :starts_at, :ends_at, :audience, :priority, :active, :one_per_user, :max_uses, :c, :c)", fields)
+            "priority, active, one_per_user, max_uses, play_offer_id, play_base_plan_id, created_at, updated_at) VALUES (:i, :title, :text, :image_url, :badge, :button_label, :action, "
+            ":link, :price_paise, :starts_at, :ends_at, :audience, :priority, :active, :one_per_user, :max_uses, :play_offer_id, :play_base_plan_id, :c, :c)", fields)
         return conn.one("SELECT * FROM akzsa_offers WHERE id = :i", {"i": fields["i"]})
 
 
@@ -154,7 +166,8 @@ def update(offer_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         conn.execute(
             "UPDATE akzsa_offers SET title = :title, text = :text, image_url = :image_url, badge = :badge, button_label = :button_label, action = :action, "
             "link = :link, price_paise = :price_paise, starts_at = :starts_at, ends_at = :ends_at, audience = :audience, priority = :priority, "
-            "active = :active, one_per_user = :one_per_user, max_uses = :max_uses, updated_at = :t WHERE id = :i", fields)
+            "active = :active, one_per_user = :one_per_user, max_uses = :max_uses, play_offer_id = :play_offer_id, "
+            "play_base_plan_id = :play_base_plan_id, updated_at = :t WHERE id = :i", fields)
         return conn.one("SELECT * FROM akzsa_offers WHERE id = :i", {"i": offer_id})
 
 
@@ -196,7 +209,7 @@ def usable_offer(conn: Any, offer_id: str, user_id: str, plan_name: str, user_pl
         raise sorry
     if not _audience_ok(offer, user_plan):
         raise sorry
-    if PLAN_OF_ACTION.get(offer["action"]) != plan_name or offer["price_paise"] is None:
+    if PLAN_OF_ACTION.get(offer["action"]) != plan_name or (offer["price_paise"] is None and not offer.get("play_offer_id")):
         raise ValueError("This offer is for a different plan.")
     if offer["max_uses"] is not None and _uses(conn, offer_id) >= offer["max_uses"]:
         raise sorry
@@ -213,6 +226,8 @@ def _card(offer: Dict[str, Any], base_prices: Dict[str, Any]) -> Dict[str, Any]:
         "id": offer["id"], "title": offer["title"], "text": offer["text"], "image_url": offer["image_url"], "badge": offer["badge"],
         "button_label": offer["button_label"], "action": offer["action"], "link": offer["link"], "plan": plan,
         "ends_at": offer["ends_at"], "price_paise": None, "original_paise": None,
+        # Google Play offer to launch (the app asks Play for the price it shows; null for a Razorpay or plain card)
+        "play_offer_id": offer.get("play_offer_id"), "play_base_plan_id": offer.get("play_base_plan_id"),
     }
     if plan and offer["price_paise"] is not None:
         card["price_paise"] = offer["price_paise"]
@@ -232,7 +247,7 @@ def active_for(user_id: str, now: Optional[int] = None) -> List[Dict[str, Any]]:
         for offer in rows:
             if not (_in_window(offer, now) and _audience_ok(offer, plan)):
                 continue
-            if offer["price_paise"] is not None:
+            if offer["price_paise"] is not None or offer.get("play_offer_id"):
                 try:
                     usable_offer(conn, offer["id"], user_id, PLAN_OF_ACTION[offer["action"]], plan, now)
                 except ValueError:
