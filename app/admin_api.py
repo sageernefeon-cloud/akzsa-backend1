@@ -473,3 +473,5 @@ def audit_log(limit: int = 50, offset: int = 0, _: str = Admin) -> Dict[str, Any
 
 def install(app) -> None:
     app.include_router(router)
+    from app import admin_web
+    app.include_router(admin_web.router)
