@@ -28,7 +28,7 @@ from app import auth_routes, limits, quota
 logger = logging.getLogger("akzsa.play")
 
 PRODUCT_ID = "akzsa_pro"
-BASE_PLANS = {"monthly": "monthly", "yearly": "yearly"}
+BASE_PLANS = {"monthly": "monthly", "yearly": "annual"}
 _API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications"
 _SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 _STATES = {

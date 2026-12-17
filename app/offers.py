@@ -118,8 +118,9 @@ def _clean(data: Dict[str, Any], existing: Optional[Dict[str, Any]] = None) -> D
     if play_offer or play_base:
         if not (play_offer and play_base):
             raise ValueError("A Google Play offer needs both the offer id and the base plan id.")
-        if PLAN_OF_ACTION.get(action) != play_base:
-            raise ValueError("The base plan id must match the button: monthly or yearly.")
+        from app import play
+        if play.BASE_PLANS.get(PLAN_OF_ACTION.get(action)) != play_base:
+            raise ValueError("The base plan id must match the button: monthly or annual.")
         price = None                       # Google Play decides and shows the price
     starts, ends = merged.get("starts_at"), merged.get("ends_at")
     starts = None if starts in (None, "") else int(starts)

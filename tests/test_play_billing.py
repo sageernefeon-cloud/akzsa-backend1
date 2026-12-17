@@ -58,11 +58,11 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(quota.plan_of("u1"), "free")
 
     def test_play_offer_card(self):
-        card = offers.create({"title": "Sale", "action": "pro_yearly", "price_paise": 500, "play_offer_id": "sale", "play_base_plan_id": "yearly"})
+        card = offers.create({"title": "Sale", "action": "pro_yearly", "price_paise": 500, "play_offer_id": "sale", "play_base_plan_id": "annual"})
         self.assertIsNone(card["price_paise"])
         self.assertEqual(offers.active_for("u1")[0]["play_offer_id"], "sale")
         with self.assertRaises(ValueError):
-            offers.create({"title": "Bad", "action": "pro_monthly", "play_offer_id": "x", "play_base_plan_id": "yearly"})
+            offers.create({"title": "Bad", "action": "pro_monthly", "play_offer_id": "x", "play_base_plan_id": "annual"})
 
 
 if __name__ == "__main__":
