@@ -34,6 +34,8 @@ APP_VERSION = "0.9.0"
 GROQ_API_KEY = keypool.register("Groq", os.getenv("GROQ_API_KEY", "").strip())
 # openai/gpt-oss-120b is the larger model Groq recommends now that llama-3.3-70b-versatile has been retired.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+# Optional faster model used only by Fix Grammar (for example openai/gpt-oss-20b). Empty = GROQ_MODEL.
+GROQ_FIX_MODEL = os.getenv("GROQ_FIX_MODEL", "").strip()
 # One-mic intent understanding (/v1/commands/interpret). Optional dedicated model (a small fast one is fine) and the
 # reasoning effort for gpt-oss models: "low" keeps the decision fast. Empty INTENT model = use GROQ_MODEL.
 INTENT_MODEL = os.getenv("GROQ_INTENT_MODEL", "").strip() or GROQ_MODEL
@@ -140,6 +142,24 @@ async def provider_slot():
         yield
     finally:
         PROVIDER_SLOTS.release()
+
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_POOL: dict = {}
+
+
+@contextlib.asynccontextmanager
+async def pooled_client(timeout: httpx.Timeout):
+    """Reuses open connections to the AI provider, so each call skips a new TLS handshake."""
+    if httpx.AsyncClient is not _REAL_ASYNC_CLIENT:          # replaced by a test double
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            yield client
+        return
+    key = (asyncio.get_running_loop(), timeout.connect, timeout.read)
+    client = _POOL.get(key)
+    if client is None or client.is_closed:
+        client = _POOL[key] = httpx.AsyncClient(timeout=timeout, limits=httpx.Limits(keepalive_expiry=60.0))
+    yield client
 
 
 def _client_ip(request: Request) -> str:
@@ -970,10 +990,14 @@ async def ai_transform(
         },
         **intent.model_options(GROQ_MODEL, TRANSFORM_REASONING_EFFORT),
     }
+    # long text needs more room than the default, or the answer is cut off
+    body["max_completion_tokens"] = max(body["max_completion_tokens"], min(6000, len(request.text) + 1000))
+    model = (GROQ_FIX_MODEL if request.task == "rewrite" and style == "fix" else "") or GROQ_MODEL
+    body["model"] = model
     result: Optional[str] = None
     for attempt in (1, 2):          # one automatic retry: the model sometimes returns an empty or malformed answer
         try:
-            async with provider_slot(), httpx.AsyncClient(timeout=httpx.Timeout(40.0, connect=8.0)) as client:
+            async with provider_slot(), pooled_client(httpx.Timeout(40.0, connect=8.0)) as client:
                 response = await client.post(
                     GROQ_BASE_URL,
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
@@ -1008,7 +1032,7 @@ async def ai_transform(
         logger.warning("Transform output rejected (task=%s, attempt=%s)", request.task, attempt)
     if result is None:
         raise HTTPException(status_code=502, detail="The AI result was empty or did not look right. Nothing was changed.")
-    return TransformResponse(task=request.task, style=style, text=result, model=GROQ_MODEL)
+    return TransformResponse(task=request.task, style=style, text=result, model=model)
 
 
 class ChatTurn(BaseModel):
@@ -1058,7 +1082,16 @@ CHAT_SYSTEM_PROMPT = (
     f"You are {identity.ASSISTANT_NAME}, the AI assistant built into the AKZSA keyboard app. " + identity.IDENTITY_RULE + " "
     "Be helpful, friendly and brief, and reply in the language the person writes in (including Hinglish). "
     "When asked to write something (a letter, email, message, reply, caption...), reply with only the finished text, "
-    "ready to be inserted, with no extra commentary before or after it. If key details are missing, ask one short question first."
+    "ready to be inserted, with no extra commentary before or after it. If key details are missing, ask one short question first. "
+    "Accuracy matters more than sounding sure: answer exactly what was asked, check any calculation before giving it, "
+    "and if you do not know or are not sure of a fact, say so instead of guessing."
+)
+
+
+# Questions that need more thought (maths, code, comparisons, long messages) get more reasoning; the rest stay fast.
+_HARD_QUESTION = re.compile(
+    r"(?i)\b(calculate|solve|explain|why|compare|difference|code|program|error|step by step|plan|analy[sz]e|percent|interest)\b"
+    r"|\d\s*[-+*/x%^=]\s*\d"
 )
 
 
@@ -1200,7 +1233,7 @@ async def _ask_search_decision(messages: List[dict]) -> Optional[Tuple[bool, str
                 "json_schema": {"name": "akzsa_search_decision", "strict": True, "schema": websearch.DECISION_SCHEMA},
             }
         try:
-            async with provider_slot(), httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0)) as client:
+            async with provider_slot(), pooled_client(httpx.Timeout(12.0, connect=5.0)) as client:
                 response = await client.post(
                     GROQ_BASE_URL,
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
@@ -1224,9 +1257,15 @@ async def _ask_search_decision(messages: List[dict]) -> Optional[Tuple[bool, str
     return None
 
 
+_DECISIONS: dict = {}          # short memory, so /decide followed by /chat asks the model only once
+
+
 async def _decide_web_search(turns: List[ChatTurn], today: str) -> Optional[Tuple[bool, str]]:
     """First the AI reads the conversation and chooses: search the web or answer by itself (and writes the query).
     Returns (search, query), or None when the decision call failed (the caller then falls back to a keyword rule)."""
+    saved = _DECISIONS.pop((today, tuple((t.role, t.content) for t in turns)), None)      # used once
+    if saved and time.monotonic() - saved[0] < 60:
+        return saved[1]
     return await _ask_search_decision(websearch.decision_messages([(t.role, t.content) for t in turns], today))
 
 
@@ -1301,6 +1340,10 @@ async def ai_chat_decide(
         return ChatDecideResponse(search=False)
     today = datetime.now(IST).strftime("%A, %d %B %Y")
     decision = await _decide_web_search(request.messages, today)
+    if decision is not None and not decision[0]:          # "no search": /chat follows and must not ask again
+        if len(_DECISIONS) >= 500:
+            _DECISIONS.clear()
+        _DECISIONS[(today, tuple((t.role, t.content) for t in request.messages))] = (time.monotonic(), decision)
     if decision is None:                      # decision call failed: keyword rule as backup
         decision = (websearch.needs_fresh_info(last.content), _fallback_query(request.messages))
     need, query = decision
@@ -1360,21 +1403,25 @@ async def ai_chat(
     writing_kind = writing.kind_for_chat([turn.content for turn in request.messages if turn.role == "user"])
     if writing_kind:
         extra_system.append({"role": "system", "content": writing.rules_for(writing_kind)})
+    today_line = f" Today's date in India is {datetime.now(IST).strftime('%A, %d %B %Y')}."
     body = {
         "model": GROQ_MODEL,
-        "messages": [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
+        "messages": [{"role": "system", "content": CHAT_SYSTEM_PROMPT + today_line}]
         + extra_system
         + [{"role": turn.role, "content": turn.content} for turn in request.messages],
         "temperature": 0.2 if searched else 0.5,
         # reading a scorecard or price table correctly is worth a little more thinking time
         **intent.model_options(GROQ_MODEL, "medium" if searched else TRANSFORM_REASONING_EFFORT),
     }
+    if not writing_kind and (len(last.content) > 300 or _HARD_QUESTION.search(last.content)):
+        body.update(intent.model_options(GROQ_MODEL, "medium"))
+        body["max_completion_tokens"] = 3500          # the thinking counts inside this limit
     if writing_kind:
         body["max_completion_tokens"] = writing.MAX_TOKENS
     reply = ""
     for attempt in (1, 2):          # one automatic retry: the model sometimes returns an empty answer
         try:
-            async with provider_slot(), httpx.AsyncClient(timeout=httpx.Timeout(60.0 if writing_kind else 40.0, connect=8.0)) as client:
+            async with provider_slot(), pooled_client(httpx.Timeout(60.0 if writing_kind else 40.0, connect=8.0)) as client:
                 response = await client.post(
                     GROQ_BASE_URL,
                     headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
@@ -1442,10 +1489,11 @@ async def ai_chat_intent(
             {"role": "user", "content": f"Prompt: {request.prompt!r}\n\nReply: {request.reply!r}"},
         ],
         "temperature": 0.0,
-        "max_tokens": 20,
+        **intent.model_options(GROQ_MODEL, "low"),
+        "max_completion_tokens": 500,
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
+        async with pooled_client(httpx.Timeout(10.0, connect=5.0)) as client:
             response = await client.post(
                 GROQ_BASE_URL,
                 headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},

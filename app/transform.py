@@ -36,7 +36,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _LANGUAGE_OK = re.compile(r"^[A-Za-z][A-Za-z \-()]{0,39}$")
 
 _STYLE_TEXT = {
-    "fix": "Fix grammar, spelling and punctuation only. Keep the wording, tone and meaning as close to the original as possible.",
+    "fix": "Fix grammar, spelling and punctuation only. Keep the wording, tone and meaning as close to the original as possible. Correct every mistake, including tense, articles, prepositions, word order and capital letters. Hinglish or any Indian language typed in Roman letters stays in Roman letters and in that language: never translate it into English, only fix its spelling and punctuation. If a sentence is already correct, leave it unchanged.",
     "polite": "Make it polite and respectful without becoming stiff or long.",
     "short": "Make it as short as possible while keeping every important fact.",
     "professional": "Make it professional and clear, suitable for work communication.",
