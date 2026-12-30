@@ -119,6 +119,13 @@ def _ist_month_start(now: int) -> int:
     return timegm((d.year, d.month, 1, 0, 0, 0)) - IST
 
 
+@router.get("/keys")
+def key_status(admin: str = Admin) -> dict:
+    from app import keypool
+
+    return {"keys": keypool.status()}
+
+
 @router.get("/stats")
 def stats(_: str = Admin) -> Dict[str, Any]:
     now = int(time.time())

@@ -1592,11 +1592,14 @@ class _SarvamSocket:
 async def _connect_sarvam_stream(url: str) -> _SarvamSocket:
     import websockets                              # installed with uvicorn[standard]; also listed in requirements.txt
 
-    headers = {"Api-Subscription-Key": keypool.current(SARVAM_API_KEY)}
-    try:
-        connection = await asyncio.wait_for(websockets.connect(url, additional_headers=headers, max_size=2 ** 20, open_timeout=10), 12)
-    except TypeError:                              # websockets < 14 calls the argument extra_headers
-        connection = await asyncio.wait_for(websockets.connect(url, extra_headers=headers, max_size=2 ** 20, open_timeout=10), 12)
+    async def open_with(key: str):
+        headers = {"Api-Subscription-Key": key}
+        try:
+            return await asyncio.wait_for(websockets.connect(url, additional_headers=headers, max_size=2 ** 20, open_timeout=10), 12)
+        except TypeError:                          # websockets < 14 calls the argument extra_headers
+            return await asyncio.wait_for(websockets.connect(url, extra_headers=headers, max_size=2 ** 20, open_timeout=10), 12)
+
+    connection = await keypool.connect(SARVAM_API_KEY, open_with)
     return _SarvamSocket(connection)
 
 
