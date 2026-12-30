@@ -14,7 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, Reques
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app import accounts, mail, push, security
+from app import accounts, mail, push, quota, security
 from app import db as dbmod
 from app import limits
 from app.accounts import AccountError
@@ -153,11 +153,22 @@ def auth_config() -> dict:
     }
 
 
+def _start_trial(session: dict) -> None:
+    """A trial problem must never break signing up."""
+    try:
+        user = session["user"]
+        quota.start_trial(user["id"], user["email"], user.get("phone"))
+    except Exception:
+        logger.exception("could not start the free trial")
+
+
 @router.post("/signup")
 def signup(body: SignupIn, request: Request) -> dict:
     database = _database()
     _throttle(AUTH_IP, _ip(request))
-    return accounts.signup(database, body.email, body.password, body.name, body.phone)
+    session = accounts.signup(database, body.email, body.password, body.name, body.phone)
+    _start_trial(session)
+    return session
 
 
 @router.post("/login")
@@ -172,7 +183,10 @@ def login(body: LoginIn, request: Request) -> dict:
 def google(body: GoogleIn, request: Request) -> dict:
     database = _database()
     _throttle(AUTH_IP, _ip(request))
-    return accounts.google_login(database, body.id_token, _google_audiences(), body.phone)
+    session = accounts.google_login(database, body.id_token, _google_audiences(), body.phone)
+    if session.get("is_new"):
+        _start_trial(session)
+    return session
 
 
 @router.post("/refresh")

@@ -41,6 +41,7 @@ SECONDS_PER_DAY = 86_400
 BATCH = 200
 INBOX_KEEP_DAYS = 90
 REMIND_DAYS = 3
+TRIAL_REMIND_DAYS = 2
 
 _DDL = [
     """CREATE TABLE IF NOT EXISTS akzsa_notifications (
@@ -358,12 +359,27 @@ def _expiry_reminders(now: int) -> int:
                           {"n": now, "u": now + REMIND_DAYS * SECONDS_PER_DAY})
         ended = conn.all("SELECT user_id, expires_at FROM akzsa_subscriptions WHERE plan = 'pro' AND expires_at <= :n AND expires_at > :o",
                          {"n": now, "o": now - REMIND_DAYS * SECONDS_PER_DAY})
+    with db.tx() as conn:
+        # Skip people who already have later Pro time (for example a Google Play subscription).
+        ending = [r for r in ending if quota.pro_until(conn, r["user_id"], now) <= r["expires_at"]]
+        ended = [r for r in ended if not quota.pro_until(conn, r["user_id"], now)]
+        trials = {r["user_id"] for r in ending + ended if quota.on_trial(conn, r["user_id"], r["expires_at"])}
     sent = 0
     for row in ending:
+        if row["user_id"] in trials:
+            if row["expires_at"] - now <= TRIAL_REMIND_DAYS * SECONDS_PER_DAY:
+                left = max(1, -(-(row["expires_at"] - now) // SECONDS_PER_DAY))
+                sent += notify_event(row["user_id"], f"trial_expiring:{row['expires_at']}", "Your free trial ends soon",
+                                     f"Your AKZSA Pro trial ends on {_date(row['expires_at'])} ({left} day{'s' if left != 1 else ''} left). Upgrade to keep the higher limits.", "akzsa://pro")
+            continue
         left = max(1, -(-(row["expires_at"] - now) // SECONDS_PER_DAY))
         sent += notify_event(row["user_id"], f"expiring:{row['expires_at']}", "Your Pro ends soon",
                              f"AKZSA Pro ends on {_date(row['expires_at'])} ({left} day{'s' if left != 1 else ''} left). Renew to keep the higher limits.", "akzsa://pro")
     for row in ended:
+        if row["user_id"] in trials:
+            sent += notify_event(row["user_id"], f"trial_expired:{row['expires_at']}", "Your free trial has ended",
+                                 "You are back on the free plan. Upgrade any time to get Pro again.", "akzsa://pro")
+            continue
         sent += notify_event(row["user_id"], f"expired:{row['expires_at']}", "Your Pro has ended",
                              "You are back on the free plan. Renew any time to get Pro again.", "akzsa://pro")
     return sent

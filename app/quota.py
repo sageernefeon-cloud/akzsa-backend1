@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
+import hmac
 import io
 import logging
 import os
@@ -129,6 +131,14 @@ _DDL = [
         state TEXT NOT NULL,
         expires_at {INT} NOT NULL,
         updated_at {INT} NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS akzsa_trial_users (
+        user_id TEXT PRIMARY KEY,
+        expires_at {INT} NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS akzsa_trials (
+        id_hash TEXT PRIMARY KEY,
+        created_at {INT} NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS akzsa_play_user_idx ON akzsa_play_purchases (user_id)",
     "CREATE INDEX IF NOT EXISTS akzsa_payments_user_idx ON akzsa_payments (user_id)",
@@ -260,6 +270,7 @@ def snapshot(user_id: str, now: Optional[int] = None) -> Dict[str, Any]:
     with database().tx() as conn:
         until = pro_until(conn, user_id, now)
         pro = bool(until)
+        trial = pro and on_trial(conn, user_id, until)
         plan = "pro" if pro else "free"
         lim = limits_for(plan)
         used = {k: _used(conn, user_id, day, k) for k in ("mic", "tools", "chat", "chars")}
@@ -267,6 +278,7 @@ def snapshot(user_id: str, now: Optional[int] = None) -> Dict[str, Any]:
     return {
         "plan": plan,
         "pro": pro,
+        "trial": trial,
         "expires_at": until if pro else None,
         "resets_at": next_reset(now),
         "limits": {k: lim[k] for k in ("mic", "tools", "chat", "chars")} | {"mic_month": lim["mic_month"], "web_search": lim["search"]},
@@ -289,6 +301,45 @@ def grant_pro(user_id: str, days: int, now: Optional[int] = None) -> int:
     return expires
 
 
+def trial_days() -> int:
+    """Length of the free Pro trial for a new account. AKZSA_TRIAL_DAYS=0 turns it off."""
+    return max(0, _env_int("AKZSA_TRIAL_DAYS", 14))
+
+
+def start_trial(user_id: str, email: str, phone: Optional[str] = None, now: Optional[int] = None) -> int:
+    """Gives a new account its free Pro days, once per email and once per phone number.
+
+    Only keyed hashes are kept, and they stay after account deletion, so deleting and signing up again
+    does not start a second trial. Returns the expiry (epoch seconds), or 0 when no trial was given.
+    """
+    days, now = trial_days(), now if now is not None else _now()
+    if not days:
+        return 0
+    key = security.jwt_secret().encode("utf-8")
+    ids = [f"email:{email.strip().lower()}"] + ([f"phone:{phone}"] if phone else [])
+    hashes = [hmac.new(key, f"trial:{i}".encode("utf-8"), hashlib.sha256).hexdigest() for i in ids]
+    expires = now + days * SECONDS_PER_DAY
+    with database().tx() as conn:
+        if any(conn.one("SELECT 1 AS x FROM akzsa_trials WHERE id_hash = :h", {"h": h}) for h in hashes):
+            return 0
+        for h in hashes:
+            conn.execute("INSERT INTO akzsa_trials (id_hash, created_at) VALUES (:h, :t)", {"h": h, "t": now})
+        conn.execute(
+            "INSERT INTO akzsa_subscriptions (user_id, plan, expires_at, updated_at) VALUES (:u, 'pro', :e, :t) "
+            "ON CONFLICT (user_id) DO NOTHING",
+            {"u": user_id, "e": expires, "t": now},
+        )
+        conn.execute("INSERT INTO akzsa_trial_users (user_id, expires_at) VALUES (:u, :e) ON CONFLICT (user_id) DO NOTHING",
+                     {"u": user_id, "e": expires})
+    return expires
+
+
+def on_trial(conn, user_id: str, until: int) -> bool:
+    """True while the Pro end date is still the trial's (buying or granting time moves it)."""
+    row = conn.one("SELECT expires_at FROM akzsa_trial_users WHERE user_id = :u", {"u": user_id})
+    return bool(row) and int(row["expires_at"]) == until
+
+
 def revoke_pro(user_id: str) -> None:
     with database().tx() as conn:
         conn.execute("DELETE FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
@@ -301,6 +352,7 @@ def purge_user(db: dbmod.Database, user_id: str) -> None:
         with db.tx() as conn:
             conn.execute("DELETE FROM akzsa_usage WHERE user_id = :u", {"u": user_id})
             conn.execute("DELETE FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id})
+            conn.execute("DELETE FROM akzsa_trial_users WHERE user_id = :u", {"u": user_id})
     except Exception:
         logger.warning("could not purge usage rows for a deleted account")
 

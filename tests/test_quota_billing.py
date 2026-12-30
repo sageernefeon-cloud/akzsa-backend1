@@ -68,7 +68,7 @@ class Base(unittest.TestCase):
 
     def setUp(self):
         env = {
-            "AKZSA_JWT_SECRET": SECRET, "GOOGLE_WEB_CLIENT_ID": "web-id.apps.googleusercontent.com", "AKZSA_ADMIN_KEY": ADMIN_KEY,
+            "AKZSA_TRIAL_DAYS": "0", "AKZSA_JWT_SECRET": SECRET, "GOOGLE_WEB_CLIENT_ID": "web-id.apps.googleusercontent.com", "AKZSA_ADMIN_KEY": ADMIN_KEY,
             "RESEND_API_KEY": "", "FIREBASE_APP_ID": "", "RAZORPAY_KEY_ID": "rzp_test_abc", "RAZORPAY_KEY_SECRET": "secret_abc",
             "RAZORPAY_WEBHOOK_SECRET": WEBHOOK_SECRET, "AKZSA_PUBLIC_URL": "https://api.example.test",
             "AKZSA_FREE_TOOLS": "3", "AKZSA_FREE_CHAT": "2", "AKZSA_FREE_MIC": "10", "AKZSA_FREE_CHARS": "10",
