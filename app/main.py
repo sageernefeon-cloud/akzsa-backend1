@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from app import admin_api, asr_guard, audio_chunks, auth_routes, billing, notifications, offers, favicons, gifs, identity, intent, keypool, limits, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
+from app import admin_api, asr_guard, audio_chunks, auth_routes, billing, notifications, offers, favicons, gifs, identity, intent, keypool, limits, owner, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
 from app import client_ip
 
 load_dotenv()
@@ -774,6 +774,7 @@ async def transcribe_voice(
 async def interpret_command(
     request: CommandRequest,
     _: None = Depends(require_client_token),
+    user_name: str = Depends(owner.account_name),
     __: None = Depends(limit_commands),
 ):
     # Resolve simple and unambiguous commands without relying on the LLM. This also
@@ -807,6 +808,7 @@ async def interpret_command(
         "model": INTENT_MODEL,
         "messages": [
             {"role": "system", "content": intent.SYSTEM_PROMPT},
+            *([{"role": "system", "content": owner.rule(user_name)}] if user_name else []),
             {"role": "user", "content": intent.build_user_payload(
                 request.transcript, request.selected_text, request.surrounding_text,
                 request.last_dictation_text, session_mode, request.mode,
@@ -853,6 +855,8 @@ async def interpret_command(
             parsed, request.transcript, request.selected_text, session_mode,
             request.surrounding_text, request.last_dictation_text,
         )
+        if isinstance(guarded.get("text"), str):
+            guarded["text"] = owner.fill(guarded["text"], user_name)
         action = CommandAction.model_validate(guarded)
         return CommandResponse(
             action=action,
@@ -936,6 +940,7 @@ async def ai_transform(
     raw_request: Request,
     x_akzsa_install_id: Optional[str] = Header(default=None),
     _: None = Depends(require_client_token),
+    user_name: str = Depends(owner.account_name),
     __: None = Depends(limit_commands),
 ):
     """AI text tools. The server only returns text; the Android client previews it and applies it on confirmation."""
@@ -977,13 +982,14 @@ async def ai_transform(
     body = {
         "model": GROQ_MODEL,
         "messages": [
-            {"role": "system", "content": transform.build_system_prompt(request.task, style, language, REPLY_ALLOW_QUESTIONS)},
+            {"role": "system", "content": transform.build_system_prompt(request.task, style, language, REPLY_ALLOW_QUESTIONS)
+             + (" " + owner.rule(user_name) if user_name and request.task == "structure" else "")},
             {
                 "role": "user",
                 "content": json.dumps(
                     transform.build_user_payload(
                         request.text, request.context, request.instruction, request.persona,
-                        owner_name=request.owner_name if request.task == "reply" else None, web_facts=web_facts),
+                        owner_name=(request.owner_name or user_name) if request.task == "reply" else None, web_facts=web_facts),
                     ensure_ascii=False,
                 ),
             },
@@ -1037,6 +1043,7 @@ async def ai_transform(
         logger.warning("Transform output rejected (task=%s, attempt=%s)", request.task, attempt)
     if result is None:
         raise HTTPException(status_code=502, detail="The AI result was empty or did not look right. Nothing was changed.")
+    result = owner.fill(result, owner.clean(request.owner_name) or user_name)
     return TransformResponse(task=request.task, style=style, text=result, model=model)
 
 
@@ -1362,6 +1369,7 @@ async def ai_chat(
     raw_request: Request,
     x_akzsa_install_id: Optional[str] = Header(default=None),
     _: None = Depends(require_client_token),
+    user_name: str = Depends(owner.account_name),
     __: None = Depends(limit_commands),
 ):
     """A normal multi-turn chatbot. The server returns one reply per call and keeps no session state.
@@ -1409,6 +1417,8 @@ async def ai_chat(
     writing_kind = writing.kind_for_chat([turn.content for turn in request.messages if turn.role == "user"])
     if writing_kind:
         extra_system.append({"role": "system", "content": writing.rules_for(writing_kind)})
+    if user_name:
+        extra_system.append({"role": "system", "content": owner.rule(user_name)})
     today_line = f" Today's date in India is {datetime.now(IST).strftime('%A, %d %B %Y')}."
     body = {
         "model": GROQ_MODEL,
@@ -1457,7 +1467,7 @@ async def ai_chat(
                 continue
             raise HTTPException(status_code=502, detail="The AI provider returned an invalid response.")
         if reply:
-            reply = identity.guard_chat_reply(reply)
+            reply = owner.fill(identity.guard_chat_reply(reply), user_name)
             return ChatResponse(reply=reply, model=GROQ_MODEL, sources=sources, searched=searched, search_note=search_note, search_query=search_query)
         logger.warning("Chat reply was empty (attempt=%s)", attempt)
     raise HTTPException(status_code=502, detail="The AI returned no reply. Please retry.")
