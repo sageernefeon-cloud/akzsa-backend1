@@ -57,6 +57,7 @@ def public_user(row: Dict[str, Any]) -> Dict[str, Any]:
         "has_password": bool(row["password_hash"]),
         "has_google": bool(row["google_sub"]),
         "needs_phone": not row["phone"],
+        "email_verified": bool(row.get("email_verified_at") or row["google_sub"]),
     }
 
 
@@ -161,12 +162,20 @@ def google_login(
         try:
             with db.tx() as conn:
                 is_new = False
+                newly_verified = False
                 user = conn.one("SELECT * FROM users WHERE google_sub = :s", {"s": google["sub"]})
                 if user is None:
                     by_email = conn.one("SELECT * FROM users WHERE email = :e", {"e": google["email"]})
                     if by_email and by_email["google_sub"] and by_email["google_sub"] != google["sub"]:
                         raise AccountError(409, "This email is already linked to a different Google account.")
                     if by_email:  # same verified email: link Google to the existing account
+                        if not by_email.get("email_verified_at") and not by_email["google_sub"]:
+                            # Nobody proved they own this address, so whoever made the password may be a stranger:
+                            # remove the password, the phone and every session before the real owner gets the account.
+                            newly_verified = True
+                            conn.execute("UPDATE users SET password_hash = NULL, phone = NULL WHERE id = :i", {"i": by_email["id"]})
+                            for table in ("refresh_tokens", "reset_codes", "verify_codes", "devices"):
+                                conn.execute(f"DELETE FROM {table} WHERE user_id = :u", {"u": by_email["id"]})
                         conn.execute(
                             "UPDATE users SET google_sub = :s, name = CASE WHEN name = '' THEN :n ELSE name END, "
                             "updated_at = :t WHERE id = :i",
@@ -181,6 +190,10 @@ def google_login(
                         )
                 else:
                     user_id = user["id"]
+                conn.execute(
+                    "UPDATE users SET email_verified_at = :t WHERE id = :i AND email_verified_at IS NULL AND email = :e",
+                    {"t": now, "i": user_id, "e": google["email"]},
+                )
                 if phone_number:
                     current = conn.one("SELECT phone FROM users WHERE id = :i", {"i": user_id})
                     if current and not current["phone"] and conn.one(
@@ -194,7 +207,7 @@ def google_login(
                 conn.execute("UPDATE users SET last_login_at = :t WHERE id = :i", {"t": now, "i": user_id})
                 user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
                 session = _issue_session(conn, user)
-            return {**session, "is_new": is_new}
+            return {**session, "is_new": is_new, "newly_verified": newly_verified}
         except Exception as error:
             if attempt == 1 and dbmod.is_integrity_error(error):  # another request created the same user first
                 continue
@@ -237,6 +250,53 @@ def logout(db: Database, refresh_token: str) -> None:
             "UPDATE refresh_tokens SET revoked_at = :n WHERE token_hash = :h AND revoked_at IS NULL",
             {"n": _now(), "h": security.hash_token(refresh_token or "")},
         )
+
+
+# ---------- email verification ----------
+
+def start_email_verification(db: Database, user_id: str) -> Optional[Tuple[str, str, str]]:
+    """(email, name, code) when a code should be emailed; None if already verified or one was sent a moment ago."""
+    now = _now()
+    with db.tx() as conn:
+        user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+        if user is None:
+            raise AccountError(401, _SESSION_ENDED)
+        if public_user(user)["email_verified"]:
+            return None
+        existing = conn.one("SELECT created_at FROM verify_codes WHERE user_id = :u", {"u": user_id})
+        if existing and now - existing["created_at"] < RESET_RESEND_COOLDOWN_S:
+            return None
+        code = security.new_reset_code()
+        conn.execute(
+            "INSERT INTO verify_codes (user_id, code_hash, created_at, expires_at, attempts) VALUES (:u, :h, :c, :e, 0) "
+            "ON CONFLICT (user_id) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at, "
+            "expires_at = excluded.expires_at, attempts = 0",
+            {"u": user_id, "h": security.hash_reset_code(user_id, "verify:" + code), "c": now, "e": now + RESET_CODE_TTL_S},
+        )
+    return user["email"], user["name"], code
+
+
+def finish_email_verification(db: Database, user_id: str, code: str) -> Dict[str, Any]:
+    code, now, failed = (code or "").strip(), _now(), False
+    with db.tx() as conn:
+        user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+        if user is None:
+            raise AccountError(401, _SESSION_ENDED)
+        if public_user(user)["email_verified"]:
+            return public_user(user)
+        row = conn.one("SELECT * FROM verify_codes WHERE user_id = :u", {"u": user_id})
+        if row is None or row["expires_at"] <= now or row["attempts"] >= RESET_MAX_ATTEMPTS:
+            failed = True
+        elif not hmac.compare_digest(row["code_hash"], security.hash_reset_code(user_id, "verify:" + code)):
+            conn.execute("UPDATE verify_codes SET attempts = attempts + 1 WHERE user_id = :u", {"u": user_id})
+            failed = True
+        else:
+            conn.execute("UPDATE users SET email_verified_at = :t WHERE id = :u", {"t": now, "u": user_id})
+            conn.execute("DELETE FROM verify_codes WHERE user_id = :u", {"u": user_id})
+            user = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+    if failed:  # raised outside the block so the attempt count is saved
+        raise AccountError(400, _BAD_CODE)
+    return public_user(user)
 
 
 # ---------- password reset ----------
@@ -293,7 +353,7 @@ def finish_password_reset(db: Database, email: str, code: str, new_password: str
                 conn.execute("UPDATE reset_codes SET attempts = attempts + 1 WHERE user_id = :u", {"u": user["id"]})
             failed = True
         else:
-            conn.execute("UPDATE users SET password_hash = :h, updated_at = :t WHERE id = :u", {"h": new_hash, "t": now, "u": user["id"]})
+            conn.execute("UPDATE users SET password_hash = :h, updated_at = :t, email_verified_at = COALESCE(email_verified_at, :t) WHERE id = :u", {"h": new_hash, "t": now, "u": user["id"]})
             conn.execute("DELETE FROM reset_codes WHERE user_id = :u", {"u": user["id"]})
             conn.execute("DELETE FROM refresh_tokens WHERE user_id = :u", {"u": user["id"]})
     if failed:  # raised after the block so the attempt counter is committed
@@ -341,7 +401,7 @@ def update_profile(db: Database, user_id: str, name: Optional[str], phone: Optio
 def delete_account(db: Database, user_id: str) -> None:
     """Removes the account and everything stored for it (Google Play requires in-app account deletion)."""
     with db.tx() as conn:
-        for table in ("refresh_tokens", "reset_codes", "devices"):
+        for table in ("refresh_tokens", "reset_codes", "verify_codes", "devices"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = :u", {"u": user_id})
         conn.execute("DELETE FROM users WHERE id = :u", {"u": user_id})
     from app import notifications, quota

@@ -262,9 +262,9 @@ class GoogleTests(Base):
         self.signup(name="")
         session = self.google()
         self.assertFalse(session["is_new"])
-        self.assertTrue(session["user"]["has_password"] and session["user"]["has_google"])
+        self.assertTrue(session["user"]["has_google"] and not session["user"]["has_password"])  # password was never verified
         self.assertEqual(session["user"]["name"], "Asha Rao")   # empty name filled from Google
-        self.assertEqual(session["user"]["phone"], "+919876543210")
+        self.assertIsNone(session["user"]["phone"])   # nor was the phone: the app asks again
 
     def test_email_linked_to_another_google_account_is_refused(self):
         self.google()

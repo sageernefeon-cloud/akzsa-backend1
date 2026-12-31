@@ -20,10 +20,12 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from app import admin_api, asr_guard, audio_chunks, auth_routes, billing, notifications, offers, favicons, gifs, identity, intent, keypool, limits, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
+from app import client_ip
 
 load_dotenv()
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logging.getLogger("uvicorn.access").addFilter(client_ip.HideTokens())
 logger = logging.getLogger("akzsa")
 # httpx logs full request URLs at INFO, and the GIPHY key travels in the query string: keep that logger quiet.
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -385,7 +387,8 @@ def _authenticate(authorization: Optional[str]) -> str:
     if user_id:
         return user_id
     # Constant-time comparison so response timing cannot be used to recover the token byte by byte.
-    if SERVER_TOKEN and hmac.compare_digest(header.encode("utf-8"), f"Bearer {SERVER_TOKEN}".encode("utf-8")):
+    # The old shared token has no account and no quota, so it never works in production.
+    if SERVER_TOKEN and not is_production() and hmac.compare_digest(header.encode("utf-8"), f"Bearer {SERVER_TOKEN}".encode("utf-8")):
         return ""
     if not SERVER_TOKEN and not security.jwt_configured():
         # Nothing configured: fine on a developer machine, never in production.
@@ -401,6 +404,8 @@ def require_client_token(request: Request, authorization: Optional[str] = Header
 
 _LOGO_PATH = Path(__file__).parent / "assets" / "akzsa-logo.png"
 
+
+app.add_middleware(client_ip.ClientIp)
 
 @app.get("/assets/akzsa-logo.png", include_in_schema=False)
 def akzsa_logo():

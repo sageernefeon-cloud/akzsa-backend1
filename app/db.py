@@ -117,6 +117,12 @@ class Database:
                 conn.execute(statement.replace("{INT}", int_type))
         # Columns added after the first release (CREATE TABLE IF NOT EXISTS does not touch an existing table).
         self.ensure_column("devices", "app_version", "TEXT")
+        self.ensure_column("users", "email_verified_at", int_type)
+        with self.tx() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS verify_codes (user_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL, "
+                f"created_at {int_type} NOT NULL, expires_at {int_type} NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)"
+            )
         self.ensure_column("devices", "last_seen_at", int_type)
         # One account per phone number. If old duplicates exist the index cannot be built yet: keep running (the signup
         # and profile checks still apply) and say so in the log. scripts/fix_duplicate_phones.py clears the duplicates.

@@ -369,13 +369,11 @@ class AdminPlanIn(BaseModel):
 
 
 @router.post("/v1/admin/plan", include_in_schema=False)
-def admin_plan(body: AdminPlanIn, x_admin_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+def admin_plan(body: AdminPlanIn, request: Request, x_admin_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     """Give (or take away) Pro by e-mail. Off (404) unless AKZSA_ADMIN_KEY is set to a long random value."""
-    expected = _env("AKZSA_ADMIN_KEY")
-    if len(expected) < 24:
-        raise HTTPException(status_code=404, detail="Not found.")
-    if not hmac.compare_digest((x_admin_key or "").encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="Invalid admin key.")
+    from app import admin_api
+
+    admin_api.require_admin(request, x_admin_key)  # same key check and wrong-key limit as the other admin routes
     with dbmod.get_database().tx() as conn:
         row = conn.one("SELECT id FROM users WHERE email = :e", {"e": body.email.strip().lower()})
     if row is None:

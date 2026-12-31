@@ -264,6 +264,23 @@ def add_mic_seconds(user_id: str, seconds: int, now: Optional[int] = None) -> No
         conn.execute("UPDATE akzsa_usage SET amount = :lim WHERE user_id = :u AND day = :d AND kind = 'mic' AND amount > :lim", {"lim": limit, "u": user_id, "d": day})
 
 
+def trial_available(user_id: str) -> bool:
+    """True when this account can still claim the free trial (same rules as start_trial)."""
+    if not trial_days():
+        return False
+    key = security.jwt_secret().encode("utf-8")
+    with database().tx() as conn:
+        user = conn.one("SELECT email, phone FROM users WHERE id = :u", {"u": user_id})
+        if user is None or conn.one("SELECT 1 AS x FROM akzsa_subscriptions WHERE user_id = :u", {"u": user_id}):
+            return False
+        ids = [f"email:{user['email'].strip().lower()}"] + ([f"phone:{user['phone']}"] if user["phone"] else [])
+        return not any(
+            conn.one("SELECT 1 AS x FROM akzsa_trials WHERE id_hash = :h",
+                     {"h": hmac.new(key, f"trial:{i}".encode("utf-8"), hashlib.sha256).hexdigest()})
+            for i in ids
+        )
+
+
 def snapshot(user_id: str, now: Optional[int] = None) -> Dict[str, Any]:
     now = now if now is not None else _now()
     day = day_key(now)
@@ -275,7 +292,10 @@ def snapshot(user_id: str, now: Optional[int] = None) -> Dict[str, Any]:
         lim = limits_for(plan)
         used = {k: _used(conn, user_id, day, k) for k in ("mic", "tools", "chat", "chars")}
         month_used = _month_used(conn, user_id, "mic", now)
+    offer = not pro and trial_available(user_id)
     return {
+        "trial_available": offer,
+        "trial_days": trial_days(),
         "plan": plan,
         "pro": pro,
         "trial": trial,
@@ -303,7 +323,7 @@ def grant_pro(user_id: str, days: int, now: Optional[int] = None) -> int:
 
 def trial_days() -> int:
     """Length of the free Pro trial for a new account. AKZSA_TRIAL_DAYS=0 turns it off."""
-    return max(0, _env_int("AKZSA_TRIAL_DAYS", 14))
+    return max(0, _env_int("AKZSA_TRIAL_DAYS", 30))
 
 
 def start_trial(user_id: str, email: str, phone: Optional[str] = None, now: Optional[int] = None) -> int:

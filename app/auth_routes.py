@@ -42,7 +42,7 @@ ADMIN_IP = limits.SlidingWindowLimiter(30, 60)
 
 def reset_limiters() -> None:
     """For tests."""
-    for limiter in (AUTH_IP, LOGIN_EMAIL, FORGOT_IP, FORGOT_EMAIL, RESET_IP, RESET_EMAIL, ADMIN_IP):
+    for limiter in (AUTH_IP, LOGIN_EMAIL, FORGOT_IP, FORGOT_EMAIL, RESET_IP, RESET_EMAIL, ADMIN_IP, VERIFY_USER, VERIFY_TRY):
         limiter.reset()
 
 
@@ -153,21 +153,12 @@ def auth_config() -> dict:
     }
 
 
-def _start_trial(session: dict) -> None:
-    """A trial problem must never break signing up."""
-    try:
-        user = session["user"]
-        quota.start_trial(user["id"], user["email"], user.get("phone"))
-    except Exception:
-        logger.exception("could not start the free trial")
-
-
 @router.post("/signup")
 def signup(body: SignupIn, request: Request) -> dict:
     database = _database()
     _throttle(AUTH_IP, _ip(request))
     session = accounts.signup(database, body.email, body.password, body.name, body.phone)
-    _start_trial(session)
+    # The free trial starts only when the person claims it (see /trial).
     return session
 
 
@@ -184,8 +175,7 @@ def google(body: GoogleIn, request: Request) -> dict:
     database = _database()
     _throttle(AUTH_IP, _ip(request))
     session = accounts.google_login(database, body.id_token, _google_audiences(), body.phone)
-    if session.get("is_new"):
-        _start_trial(session)
+    session.pop("newly_verified", None)
     return session
 
 
@@ -200,6 +190,59 @@ def refresh(body: RefreshIn, request: Request) -> dict:
 def logout(body: RefreshIn) -> dict:
     accounts.logout(_database(), body.refresh_token)
     return {"ok": True}
+
+
+# ---------- email verification ----------
+
+VERIFY_USER = limits.SlidingWindowLimiter(5, 3600)
+VERIFY_TRY = limits.SlidingWindowLimiter(15, 900)
+
+
+class VerifyIn(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
+
+
+def _send_verify_email(to: str, name: str, code: str) -> None:
+    try:
+        if not mail.send_email(to, *mail.verify_code_email(name, code)) and not _is_production():
+            logger.info("DEV ONLY: verification code for %s is %s", to, code)
+    except Exception as error:
+        logger.warning("verification email failed: %s", type(error).__name__)
+
+
+@router.post("/verify/send")
+def verify_send(background: BackgroundTasks, user_id: str = Depends(current_user_id)) -> dict:
+    _throttle(VERIFY_USER, user_id)
+    result = accounts.start_email_verification(_database(), user_id)
+    if result:
+        background.add_task(_send_verify_email, *result)
+    return {"ok": True, "message": "We sent a 6-digit code to your email. It works for 15 minutes."}
+
+
+@router.post("/verify")
+def verify(body: VerifyIn, user_id: str = Depends(current_user_id)) -> dict:
+    _throttle(VERIFY_TRY, user_id)
+    user = accounts.finish_email_verification(_database(), user_id, body.code)
+    return {"ok": True, "user": user}
+
+
+# ---------- free trial ----------
+
+@router.post("/trial")
+def claim_trial(user_id: str = Depends(current_user_id)) -> dict:
+    with _database().tx() as conn:
+        row = conn.one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+    if row is None:
+        raise AccountError(401, "Please log in again.")
+    user = accounts.public_user(row)
+    if not user["email_verified"]:
+        raise AccountError(403, "Verify your email first.")
+    if not user["phone"]:
+        raise AccountError(403, "Add your phone number first.")
+    expires = quota.start_trial(user_id, user["email"], user["phone"]) if quota.trial_available(user_id) else 0
+    if not expires:
+        raise AccountError(409, "The free trial has already been used for this account.")
+    return {"ok": True, "expires_at": expires}
 
 
 # ---------- password reset ----------

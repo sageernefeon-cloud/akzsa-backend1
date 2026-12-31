@@ -115,6 +115,16 @@ If you did not ask for this, you can ignore this email. Your password stays the 
     return "Your AKZSA password reset code", _layout("Reset your password", f"Your code is valid for {minutes} minutes.", body), text
 
 
+def verify_code_email(name: str, code: str, minutes: int = 15) -> Tuple[str, str, str]:
+    """Returns (subject, html, text). Same layout as the reset email."""
+    _, page, text = reset_code_email(name, code, minutes)
+    for old, new in (("Reset your password", "Verify your email"), ("to choose a new password", "to verify your email"),
+                     ("password reset code", "verification code"),
+                     ("Your password stays the same, and nobody", "Nobody"), ("; your password stays the same", "")):
+        page, text = page.replace(old, new), text.replace(old, new)
+    return "Your AKZSA verification code", page, text
+
+
 def password_changed_email(name: str) -> Tuple[str, str, str]:
     greeting = html.escape(_greeting(name))
     when = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
