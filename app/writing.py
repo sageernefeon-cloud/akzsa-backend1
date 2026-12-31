@@ -16,7 +16,7 @@ _ASKS_FOR_WRITING = re.compile(
 # "how to write a report" or "what is an essay" ask about the thing, they do not ask for one.
 _QUESTION_START = re.compile(r"(?i)^\s*(how|what|why|when|which|who|explain|tell me about|difference)\b")
 _FOLLOW_UP = re.compile(
-    r"(?i)\b(shorter|longer|more|add|remove|change|rewrite|again|improve|simpler|simple|formal|polite|"
+    r"(?i)\b(shorter|longer|more|add|remove|change|rewrite|again|improve|simpler|simple|expand|formal|polite|"
     r"short|long|make it|chhota|bada|badal)\b"
 )
 
