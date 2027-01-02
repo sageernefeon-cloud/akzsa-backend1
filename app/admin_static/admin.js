@@ -38,7 +38,7 @@
   }
 
   // ------------------------------------------------------------------ shell and routing
-  const VIEWS = { dash: ["Dashboard", dashboard], notify: ["Notifications", notifications], users: ["Users", users], payments: ["Payments", payments], offers: ["Offers", offerList], settings: ["Prices and limits", settingsView], audit: ["Audit log", auditView] };
+  const VIEWS = { dash: ["Dashboard", dashboard], notify: ["Notifications", notifications], users: ["Users", users], payments: ["Payments", payments], offers: ["Offers", offerList], settings: ["Prices and limits", settingsView], feedback: ["Feedback", feedbackView], audit: ["Audit log", auditView] };
   function shell() {
     root.innerHTML = `<div class="app"><aside class="side"><a class="brand" href="/"><img src="/admin/logo.png" alt="" width="30" height="30">AKZSA</a>
       ${Object.entries(VIEWS).map(([k, v]) => `<a class="nav-i" href="#${k}" data-k="${k}">${v[0]}</a>`).join("")}
@@ -239,6 +239,19 @@
     el.querySelectorAll("[data-s]").forEach(b => b.onclick = () => save(b.dataset.s, parseInt($(`input[data-k="${b.dataset.s}"]`, el).value, 10)));
     el.querySelectorAll("[data-r]").forEach(b => b.onclick = () => save(b.dataset.r, null));
   }
+  async function feedbackView(el, show) {
+    const all = show === "all";
+    const d = await api("/feedback?limit=100" + (all ? "&show=all" : ""));
+    el.innerHTML = `<h1>Feedback</h1><p class="sub">Ratings and messages sent from inside the app. Average: ${d.average == null ? "no ratings yet" : esc(d.average) + " of 5 from " + esc(d.ratings)}.</p>
+      <p><a class="btn ghost sm" href="#${all ? "feedback" : "feedback/all"}">${all ? "Show open only" : "Show all"}</a></p>
+      <table class="tbl"><thead><tr><th>When</th><th>Person</th><th>Stars</th><th>Message</th><th>App and phone</th><th></th></tr></thead><tbody>${(d.feedback || []).map(f => `<tr><td>${when(f.created_at)}</td><td>${esc(f.name || "user")}<br><span class="muted">${esc(f.email)}</span></td><td>${f.rating ? "★".repeat(f.rating) : "-"}</td><td class="wrapc">${esc(f.message)}</td><td class="muted">${esc(f.app_version)}<br>${esc(f.device)}</td><td>${f.done ? '<span class="pill ok">done</span>' : `<button class="btn ghost sm" data-done="${esc(f.id)}">Mark done</button>`}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">Nothing yet.</td></tr>`}</tbody></table>`;
+    el.querySelectorAll("[data-done]").forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try { await api("/feedback/" + encodeURIComponent(b.getAttribute("data-done")) + "/done", { method: "POST" }); await feedbackView(el, show); }
+      catch (e) { b.disabled = false; toast(e.message, "bad"); }
+    });
+  }
+
   async function auditView(el) {
     const d = await api("/audit?limit=100");
     el.innerHTML = `<h1>Audit log</h1><p class="sub">Every change made from the panel.</p><table class="tbl"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>${(d.audit || []).map(a => `<tr><td>${when(a.at)}</td><td>${esc(a.actor)}</td><td>${esc(a.action)}</td><td class="mono">${esc(a.target)}</td><td class="wrapc mono">${esc(a.detail)}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">Empty.</td></tr>`}</tbody></table>`;

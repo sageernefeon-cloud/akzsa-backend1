@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from app import admin_api, asr_guard, audio_chunks, auth_routes, billing, notifications, offers, favicons, gifs, identity, intent, keypool, limits, owner, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing
+from app import admin_api, asr_guard, audio_chunks, auth_routes, billing, notifications, offers, favicons, gifs, identity, intent, keypool, limits, owner, quota, sarvam, security, stream_relay, transform, translit, voice_prompt, websearch, writing, feedback
 from app import client_ip
 
 load_dotenv()
@@ -206,6 +206,7 @@ billing.install(app)
 notifications.install(app)
 offers.install(app)
 admin_api.install(app)
+feedback.install(app)
 
 
 @app.middleware("http")

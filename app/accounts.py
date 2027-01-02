@@ -404,8 +404,9 @@ def delete_account(db: Database, user_id: str) -> None:
         for table in ("refresh_tokens", "reset_codes", "verify_codes", "devices"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = :u", {"u": user_id})
         conn.execute("DELETE FROM users WHERE id = :u", {"u": user_id})
-    from app import notifications, quota
+    from app import feedback, notifications, quota
 
+    feedback.purge_user(db, user_id)
     quota.purge_user(db, user_id)
     notifications.purge_user(db, user_id)
 
